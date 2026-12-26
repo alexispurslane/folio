@@ -55,28 +55,7 @@ pub(super) fn view_block_picker_button<'a>(
     on_press: Message,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let badge = kit::picker_badge_box(bt.short_badge(), highlighted, None, p);
-    button(
-        row![
-            badge,
-            text(bt.display_name())
-                .size(12.0)
-                .color(kit::rgba(if highlighted { p.accent } else { p.ink })),
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([5, 7])
-    .style(move |_, status| {
-        if highlighted {
-            kit::tab_toggle_style(true, status, p)
-        } else {
-            kit::menu_row_style(status, p)
-        }
-    })
-    .on_press(on_press)
-    .into()
+    kit::picker_tile_button(bt.short_badge(), bt.display_name(), highlighted, on_press, p)
 }
 
 fn callout_badge_color(bt: BlockType, p: crate::theme::ThemePalette) -> Option<[f32; 4]> {
@@ -566,12 +545,10 @@ fn view_block_sheet_card<'a>(
 /// Shared icon-bearing action row for every top-level action in Insert and BlockMenu sheets.
 fn block_sheet_icon_action<'a, 'b>(
     icon_bytes: &'static [u8],
-    mut spec: kit::MenuActionRowSpec<'a, 'b, Message>,
+    spec: kit::MenuActionRowSpec<'a, 'b, Message>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let icon_col = spec.text_color.unwrap_or(p.muted_ink);
-    spec.leading = Some(icons::icon_svg(icon_bytes, BLOCK_SHEET_ICON_SIZE_PX, kit::rgba(icon_col)).into());
-    kit::menu_action_row(spec, p)
+    kit::menu_icon_action_row(icon_bytes, spec, p)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

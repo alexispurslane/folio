@@ -4,7 +4,7 @@ use super::{FolioApp, Message, SettingsTab};
 use crate::doc_widget::UnclampedPin;
 use crate::kit;
 use crate::responsive::{
-    OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement, clamp_window_size,
+    ChromeInputMode, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement, clamp_window_size,
 };
 use crate::workspace::PaneId;
 use iced::widget::{Id, container, mouse_area, space, stack};
@@ -141,6 +141,29 @@ impl FolioApp {
         self.chrome.safe_insets
     }
 
+    /// Returns the live observed OS display scale factor (`1.0` on standard 1x displays, `2.625`
+    /// on a 420 dpi phone, `3.0` on a 3x display).
+    #[must_use]
+    pub fn display_scale_factor(&self) -> f32 {
+        let raw = f32::from_bits(
+            self.services
+                .observed_scale
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if raw.is_finite() && raw > 0.0 {
+            raw.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Returns `true` when the active session uses touch-capable input (touch events observed or
+    /// native Android/iOS host).
+    #[must_use]
+    pub fn is_touch_input_active(&self) -> bool {
+        self.input.last_input_was_touch || cfg!(any(target_os = "android", target_os = "ios"))
+    }
+
     /// Returns bottom clearance (logical px) for bottom-anchored popovers (`SessionTimer`, `Update`).
     #[must_use]
     pub(super) fn bottom_popover_clearance(&self) -> f32 {
@@ -155,11 +178,12 @@ impl FolioApp {
     /// Single authority deciding whether the active pane renders the hover-free floating
     /// active-block handle pill (`⋮⋮ | +`) instead of desktop hover-only margin handles.
     ///
-    /// Enabled on compact widths (`< 680 px`, including resized narrow desktop windows) and on
-    /// wider screens once touch input occurs (tablets / iPads).
+    /// Enabled on compact widths (`< 680 px`), phone layouts (including landscape phones), and
+    /// touch-capable sessions (touch input observed or native Android/iOS host).
     #[must_use]
     pub(super) fn uses_active_block_handle(&self) -> bool {
-        self.responsive_metrics().is_compact_width() || self.input.last_input_was_touch
+        let resp = self.responsive_metrics();
+        resp.is_compact_width() || resp.is_phone_layout() || self.is_touch_input_active()
     }
 
     /// Computes the pure view-time responsive layout projection for the current window size
@@ -173,10 +197,17 @@ impl FolioApp {
             (self.chrome.window_size.height - safe.vertical_total())
                 .max(crate::responsive::MIN_WINDOW_HEIGHT_PX),
         );
-        ResponsiveMetrics::from_window(
+        let input_mode = if self.is_touch_input_active() {
+            ChromeInputMode::Touch
+        } else {
+            ChromeInputMode::Pointer
+        };
+        ResponsiveMetrics::from_window_with_scale(
             effective,
             self.settings.panels.outline_open,
             self.settings.panels.right_panel_open,
+            input_mode,
+            self.display_scale_factor(),
         )
     }
 
@@ -241,6 +272,21 @@ impl FolioApp {
         let clamped = clamp_window_size(size);
         self.chrome.window_size = clamped;
         self.sync_pane_viewports_from_window();
+        Task::none()
+    }
+
+    /// Stores an updated OS/display scale factor and re-syncs pane viewports when it changes.
+    pub(super) fn handle_window_scale_factor_observed(&mut self, scale: f32) -> Task<Message> {
+        if scale.is_finite() && scale > 0.0 {
+            let clamped = scale.clamp(0.5, 4.0);
+            let prev = self.display_scale_factor();
+            self.services
+                .observed_scale
+                .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            if (clamped - prev).abs() > 1e-4 {
+                self.sync_pane_viewports_from_window();
+            }
+        }
         Task::none()
     }
 

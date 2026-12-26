@@ -2391,6 +2391,7 @@ fn execute_chrome_and_relaunch_action(
             execute_resize_window(app, model, *width, *height);
         }
         UiAction::SetSafeInsets(insets) => execute_set_safe_insets(app, model, *insets),
+        UiAction::SetDisplayScale(scale) => execute_set_display_scale(app, model, *scale),
         UiAction::SetSystemAppearance {
             appearance,
             via_worker_event,
@@ -2670,6 +2671,52 @@ fn execute_set_safe_insets(
     assert_eq!(
         after.focused_pane, before.focused_pane,
         "PlatformSafeInsetsChanged must preserve focused pane"
+    );
+}
+
+fn execute_set_display_scale(app: &mut FolioApp, model: &ReferenceUiModel, incoming: f32) {
+    let before = app.inspect_ui_state();
+    let before_overlay = active_escape_overlay(app);
+    let before_scale = app.display_scale_factor();
+    let before_font_px = app.typo.font_size_px;
+    let _ = app.update(Message::WindowScaleFactorObserved(incoming));
+
+    let expected_scale = if incoming.is_finite() && incoming > 0.0 {
+        incoming.clamp(0.5, 4.0)
+    } else {
+        before_scale
+    };
+    assert!(
+        (app.display_scale_factor() - expected_scale).abs() < 1e-5,
+        "WindowScaleFactorObserved({incoming}) expected display_scale_factor={expected_scale}, got {}",
+        app.display_scale_factor()
+    );
+    assert_eq!(
+        app.typo.font_size_px, before_font_px,
+        "WindowScaleFactorObserved must never alter manuscript prose font size"
+    );
+
+    let after = app.inspect_ui_state();
+    assert_eq!(
+        after.panels, model.settings.panels,
+        "WindowScaleFactorObserved must never mutate settings.panels"
+    );
+    assert_eq!(
+        after.panels, before.panels,
+        "WindowScaleFactorObserved must preserve open/closed panel booleans"
+    );
+    assert_eq!(
+        after.overlays, before.overlays,
+        "WindowScaleFactorObserved must preserve open overlay state"
+    );
+    assert_eq!(
+        active_escape_overlay(app),
+        before_overlay,
+        "WindowScaleFactorObserved must not silently close open modals or popups"
+    );
+    assert_eq!(
+        after.focused_pane, before.focused_pane,
+        "WindowScaleFactorObserved must preserve focused pane"
     );
 }
 

@@ -743,7 +743,7 @@ impl FolioApp {
             SELECTION_LINK_BUTTON_ID,
             icons::icon_svg(
                 icons::LINK_SVG,
-                kit::BUBBLE_ICON_SIZE_PX,
+                kit::bubble_icon_size(),
                 kit::rgba(if link_active { p.accent } else { p.ink }),
             ),
             link_active,
@@ -756,7 +756,7 @@ impl FolioApp {
         );
 
         let resp = self.responsive_metrics();
-        let bar_h = kit::FLOATING_BUBBLE_HEIGHT_PX;
+        let bar_h = kit::floating_bubble_height();
         let (bar_body, card_w, bar_w_est): (Element<'a, Message>, Length, f32) =
             if let Some(current_url) = link_url {
                 let input = kit::text_field(
@@ -827,12 +827,13 @@ impl FolioApp {
         let show_clipboard = self.uses_active_block_handle();
         let show_cut = show_clipboard && !info.read_only;
         let clip_kind = self.clipboard.kind();
+        let btn_w = kit::bubble_icon_btn_w();
         let (paste_items, paste_w, paste) = if !show_clipboard || info.read_only {
             (0usize, 0.0_f32, kit::BubbleClipboardPaste::None)
         } else if clip_kind.shows_inline_paste() {
             (
                 1,
-                kit::BUBBLE_ICON_BTN_W_PX,
+                btn_w,
                 kit::BubbleClipboardPaste::InlineText {
                     id: SELECTION_PASTE_BUTTON_ID,
                     on_press: Message::SelectionFormat(SelectionFormatAction::Paste),
@@ -860,12 +861,12 @@ impl FolioApp {
         let fixed_icons = fixed_clip_icons + fmt_icons;
         let item_count = fixed_icons + paste_items + divider_count;
         let gaps = item_count.saturating_sub(1) as f32 * 2.0;
-        let ideal_w = (fixed_icons as f32 * kit::BUBBLE_ICON_BTN_W_PX
+        let ideal_w = (fixed_icons as f32 * btn_w
             + paste_w
             + divider_count as f32 * 7.0
             + gaps
-            + 12.0)
-            .ceil();
+            + kit::floating_bubble_horizontal_chrome())
+        .ceil();
         let clipboard = kit::BubbleClipboardGroup {
             copy: show_clipboard.then_some((
                 SELECTION_COPY_BUTTON_ID,

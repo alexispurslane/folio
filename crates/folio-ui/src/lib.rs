@@ -72,7 +72,10 @@ pub use popover_dropdown::{
     PopoverOption, PopoverTriggerConfig, PopoverTriggerStyle, clamp_popover_rect,
     open_popover_dropdown, step_dropdown_index,
 };
-pub use responsive::{ChromeTier, OverlayDrawerSide, ResponsiveMetrics, SidebarPlacement};
+pub use responsive::{
+    ChromeInputMode, ChromeTier, MAX_CHROME_TOUCH_SCALE, OverlayDrawerSide, ResponsiveMetrics,
+    SidebarPlacement, compute_chrome_touch_scale,
+};
 pub use settings::{
     AppSettings, CanvasGuideSettings, ConfirmationSettings, FocusChromeSettings,
     IntegrationSettings, MAX_RECENT_FILES, OpenTypeSettings, PanelSettings,

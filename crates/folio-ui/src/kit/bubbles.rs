@@ -2,8 +2,8 @@
 //! the single focused-block action bubble, and the multi-block selection bubble.
 
 use super::{
-    elevated_popover_surface, flat_surface, menu_row_style, rgba, rgba_alpha, tab_toggle_style,
-    ui_font_semibold, with_id,
+    elevated_popover_surface, flat_surface, menu_row_style, rgba, rgba_alpha, scale_pad, scale_px,
+    scale_px_round, tab_toggle_style, ui_font_semibold, with_id,
 };
 use crate::icons;
 use crate::motion_widgets::touch_opaque;
@@ -21,8 +21,46 @@ pub const BUBBLE_ICON_BTN_W_PX: f32 = 26.0;
 /// Height (px) of one pure-icon action button inside a floating action bubble.
 pub const BUBBLE_ICON_BTN_H_PX: f32 = 24.0;
 
-/// Logical icon size (px) inside a floating action bubble button.
+/// Logical icon size (px) inside a floating action bubble button at `1.0x` chrome scale.
 pub const BUBBLE_ICON_SIZE_PX: f32 = 13.5;
+
+const BUBBLE_BASE_PAD: [u16; 2] = [4, 5];
+
+fn bubble_pad() -> [u16; 2] {
+    scale_pad(BUBBLE_BASE_PAD)
+}
+
+/// Touch-scaled width (px) of one icon button cell inside a floating action bubble.
+#[must_use]
+pub fn bubble_icon_btn_w() -> f32 {
+    scale_px_round(BUBBLE_ICON_BTN_W_PX)
+}
+
+/// Touch-scaled height (px) of one icon button cell inside a floating action bubble.
+#[must_use]
+pub fn bubble_icon_btn_h() -> f32 {
+    scale_px_round(BUBBLE_ICON_BTN_H_PX)
+}
+
+/// Touch-scaled logical icon size (px) inside a floating action bubble button.
+#[must_use]
+pub fn bubble_icon_size() -> f32 {
+    scale_px(BUBBLE_ICON_SIZE_PX)
+}
+
+/// Touch-scaled logical height (px) of every floating action bubble, matching its rendered padding
+/// and inner button height identically.
+#[must_use]
+pub fn floating_bubble_height() -> f32 {
+    let pad = bubble_pad();
+    bubble_icon_btn_h() + f32::from(pad[0]) * 2.0 + 2.0
+}
+
+/// Touch-scaled horizontal padding plus border chrome (px) for floating action bubble clamping.
+#[must_use]
+pub fn floating_bubble_horizontal_chrome() -> f32 {
+    f32::from(bubble_pad()[1]) * 2.0 + 2.0
+}
 
 /// Semantic Iced widget ID for the top-level Copy icon button inside [`block_action_bubble`].
 pub const BLOCK_BUBBLE_COPY_ID: &str = "block-bubble-copy";
@@ -128,17 +166,18 @@ pub fn paste_blocks_badge_label(count: usize) -> String {
 }
 
 /// Deterministic width (px) of the badged `Paste blocks below` button shared by all three
-/// floating action bubbles.
+/// floating action bubbles, scaled by the active UI-kit touch scale.
 #[must_use]
 pub fn paste_blocks_button_width(count: usize) -> f32 {
     let n = count.max(1);
-    if n > 99 {
+    let base = if n > 99 {
         52.0
     } else if n >= 10 {
         47.0
     } else {
         42.0
-    }
+    };
+    scale_px_round(base)
 }
 
 /// Computes the deterministic `(width, height)` footprint in logical pixels for a floating
@@ -146,10 +185,11 @@ pub fn paste_blocks_button_width(count: usize) -> f32 {
 /// `[ ⋮⋮ ] | ([Copy] [Cut] [Paste?] |)? [Delete] | [+]`.
 #[must_use]
 pub fn block_action_bubble_size(footprint: BlockBubbleFootprint) -> Size {
+    let btn_w = bubble_icon_btn_w();
     let copy_cut_icons = if footprint.has_copy_cut { 2usize } else { 0 };
     let (paste_items, paste_w) = match footprint.paste {
         BlockBubblePasteFootprint::None => (0usize, 0.0_f32),
-        BlockBubblePasteFootprint::InlineText => (1, BUBBLE_ICON_BTN_W_PX),
+        BlockBubblePasteFootprint::InlineText => (1, btn_w),
         BlockBubblePasteFootprint::BlocksBelow { count } => (1, paste_blocks_button_width(count)),
     };
     let has_clipboard = footprint.has_copy_cut || paste_items > 0;
@@ -158,10 +198,9 @@ pub fn block_action_bubble_size(footprint: BlockBubbleFootprint) -> Size {
     let item_count = icon_count + paste_items + divider_count;
     let gaps = item_count.saturating_sub(1) as f32 * 2.0;
     let dividers = divider_count as f32 * 7.0;
-    let chrome = 12.0;
-    let width =
-        (icon_count as f32 * BUBBLE_ICON_BTN_W_PX + paste_w + gaps + dividers + chrome).ceil();
-    Size::new(width, FLOATING_BUBBLE_HEIGHT_PX)
+    let chrome = floating_bubble_horizontal_chrome();
+    let width = (icon_count as f32 * btn_w + paste_w + gaps + dividers + chrome).ceil();
+    Size::new(width, floating_bubble_height())
 }
 
 /// Shared elevated floating action bubble container wrapped in [`touch_opaque`] so touch
@@ -176,7 +215,7 @@ pub fn floating_action_bubble<'a, Message: 'a>(
     let mut card = container(body)
         .id(Id::new(id))
         .width(width)
-        .padding([4, 5])
+        .padding(bubble_pad())
         .style(move |_| elevated_popover_surface(p));
     if let Some(limit) = max_width {
         card = card.max_width(limit);
@@ -184,7 +223,7 @@ pub fn floating_action_bubble<'a, Message: 'a>(
     touch_opaque(card)
 }
 
-/// Standard `26 x 24 px` icon button cell shared by all floating action bubbles.
+/// Standard icon button cell shared by all floating action bubbles, scaled internally by `kit`.
 pub fn bubble_icon_button<'a, Message: Clone + 'a>(
     id: &'static str,
     content: impl Into<Element<'a, Message>>,
@@ -192,14 +231,16 @@ pub fn bubble_icon_button<'a, Message: Clone + 'a>(
     on_press: Message,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    let btn_w = bubble_icon_btn_w();
+    let btn_h = bubble_icon_btn_h();
     with_id(
         id,
         button(
             container(content)
-                .width(Length::Fixed(BUBBLE_ICON_BTN_W_PX))
-                .height(Length::Fixed(BUBBLE_ICON_BTN_H_PX))
-                .center_x(Length::Fixed(BUBBLE_ICON_BTN_W_PX))
-                .center_y(Length::Fixed(BUBBLE_ICON_BTN_H_PX)),
+                .width(Length::Fixed(btn_w))
+                .height(Length::Fixed(btn_h))
+                .center_x(Length::Fixed(btn_w))
+                .center_y(Length::Fixed(btn_h)),
         )
         .padding(0)
         .style(move |_, status| {
@@ -223,19 +264,19 @@ pub fn bubble_svg_button<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     bubble_icon_button(
         id,
-        icons::icon_svg(icon_bytes, BUBBLE_ICON_SIZE_PX, rgba(color)),
+        icons::icon_svg(icon_bytes, bubble_icon_size(), rgba(color)),
         false,
         on_press,
         p,
     )
 }
 
-/// `1 x 14 px` vertical hairline separating logical action groups inside a floating bubble.
+/// `1 x 14 px` (scaled) vertical hairline separating logical action groups inside a floating bubble.
 pub fn bubble_divider<'a, Message: 'a>(p: ThemePalette) -> Element<'a, Message> {
     container(
         container(space::vertical())
             .width(Length::Fixed(1.0))
-            .height(Length::Fixed(14.0))
+            .height(Length::Fixed(scale_px_round(14.0)))
             .style(move |_| flat_surface(p.border)),
     )
     .padding([0, 3])
@@ -251,15 +292,16 @@ pub fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let badge = paste_blocks_badge_label(count);
     let btn_w = paste_blocks_button_width(count);
+    let btn_h = bubble_icon_btn_h();
     let chip = container(
         text(badge)
-            .size(9.5)
+            .size(scale_px(9.5))
             .line_height(1.0)
             .font(ui_font_semibold())
             .wrapping(text::Wrapping::None)
             .color(rgba(p.accent)),
     )
-    .padding([1, 4])
+    .padding(scale_pad([1, 4]))
     .style(move |_| container::Style {
         background: Some(Background::Color(rgba_alpha(p.accent, 0.14))),
         border: Border {
@@ -275,7 +317,7 @@ pub fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
                 row![
                     icons::icon_svg(
                         icons::PASTE_BLOCKS_BELOW_SVG,
-                        BUBBLE_ICON_SIZE_PX,
+                        bubble_icon_size(),
                         rgba(p.ink),
                     ),
                     chip,
@@ -284,9 +326,9 @@ pub fn bubble_paste_blocks_button<'a, Message: Clone + 'a>(
                 .align_y(Alignment::Center),
             )
             .width(Length::Fixed(btn_w))
-            .height(Length::Fixed(BUBBLE_ICON_BTN_H_PX))
+            .height(Length::Fixed(btn_h))
             .center_x(Length::Fixed(btn_w))
-            .center_y(Length::Fixed(BUBBLE_ICON_BTN_H_PX)),
+            .center_y(Length::Fixed(btn_h)),
         )
         .padding(0)
         .style(move |_, status| menu_row_style(status, p))
@@ -348,16 +390,18 @@ pub fn block_action_bubble<'a, Message: Clone + 'a>(
     spec: BlockActionBubbleSpec<Message>,
     p: ThemePalette,
 ) -> Element<'a, Message> {
+    let btn_w = bubble_icon_btn_w();
+    let btn_h = bubble_icon_btn_h();
     let grip_cell = container(icons::icon_svg(
         icons::GRIP_SVG,
-        BUBBLE_ICON_SIZE_PX,
+        bubble_icon_size(),
         rgba(p.muted_ink),
     ))
     .id(Id::new(spec.gripper_id))
-    .width(Length::Fixed(BUBBLE_ICON_BTN_W_PX))
-    .height(Length::Fixed(BUBBLE_ICON_BTN_H_PX))
-    .center_x(Length::Fixed(BUBBLE_ICON_BTN_W_PX))
-    .center_y(Length::Fixed(BUBBLE_ICON_BTN_H_PX));
+    .width(Length::Fixed(btn_w))
+    .height(Length::Fixed(btn_h))
+    .center_x(Length::Fixed(btn_w))
+    .center_y(Length::Fixed(btn_h));
     let grip_btn = mouse_area(grip_cell)
         .interaction(mouse::Interaction::Grab)
         .on_press(spec.on_gripper_press)

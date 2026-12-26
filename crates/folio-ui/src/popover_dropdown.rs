@@ -327,7 +327,7 @@ fn merge_shell_flags<Message>(dst: &mut Shell<'_, Message>, src: Shell<'_, MenuA
 fn clipped_label<'a>(label: String, color: [f32; 4]) -> Element<'a, MenuAction> {
     container(
         text(label)
-            .size(12.0)
+            .size(kit::scale_px(12.0))
             .wrapping(text::Wrapping::None)
             .color(kit::rgba(color)),
     )
@@ -343,9 +343,9 @@ fn build_trigger_element<'a>(
     let is_picker = matches!(cfg.style, PopoverTriggerStyle::PickerTile { .. });
     let active = matches!(cfg.style, PopoverTriggerStyle::PickerTile { active: true });
     let label_col = if active { p.accent } else { p.ink };
-    let pad: [u16; 2] = if is_picker { [5, 7] } else { [6, 10] };
+    let pad: [u16; 2] = kit::scale_pad(if is_picker { [5, 7] } else { [6, 10] });
 
-    let mut inner = row![].spacing(7).align_y(Alignment::Center);
+    let mut inner = row![].spacing(kit::scale_u32(7)).align_y(Alignment::Center);
     if let Some(ref badge) = cfg.badge {
         inner = inner.push(kit::picker_badge_box(badge, active, cfg.badge_color, p));
     }
@@ -354,7 +354,7 @@ fn build_trigger_element<'a>(
         .push(
             container(icons::icon_svg(
                 icons::CHEVRON_DOWN_SVG,
-                13.0,
+                kit::scale_px(13.0),
                 kit::dropdown_handle_color_for(p, active),
             ))
             .id(Id::new(POPOVER_CHEVRON_DOWN_ID)),
@@ -385,7 +385,7 @@ fn build_option_row<'a, T>(
 ) -> Element<'a, MenuAction> {
     let selected = opt.selected;
     let label_col = if selected { p.accent } else { p.ink };
-    let mut r = row![].spacing(7).align_y(Alignment::Center);
+    let mut r = row![].spacing(kit::scale_u32(7)).align_y(Alignment::Center);
     if let Some(ref badge) = opt.badge {
         r = r.push(kit::picker_badge_box(badge, selected, opt.badge_color, p));
     }
@@ -394,7 +394,7 @@ fn build_option_row<'a, T>(
         r = r.push(
             container(icons::icon_svg(
                 icons::CHECK_SVG,
-                13.0,
+                kit::scale_px(13.0),
                 kit::rgba(p.accent),
             ))
             .id(Id::new(POPOVER_SELECTED_CHECK_ID)),
@@ -403,7 +403,7 @@ fn build_option_row<'a, T>(
 
     let btn = button(r.width(Length::Fill))
         .width(Length::Fill)
-        .padding([5, 10])
+        .padding(kit::scale_pad([5, 10]))
         .style(move |_, status| {
             if selected {
                 button::Style {
@@ -437,7 +437,7 @@ fn build_menu_element<'a, T>(
     options: &[PopoverOption<T>],
     p: ThemePalette,
 ) -> Element<'a, MenuAction> {
-    let mut header_row = row![].spacing(7).align_y(Alignment::Center);
+    let mut header_row = row![].spacing(kit::scale_u32(7)).align_y(Alignment::Center);
     if let Some(ref badge) = cfg.badge {
         header_row = header_row.push(kit::picker_badge_box(badge, true, cfg.badge_color, p));
     }
@@ -445,14 +445,14 @@ fn build_menu_element<'a, T>(
         .push(clipped_label(cfg.label.clone(), p.accent))
         .push(icons::icon_svg(
             icons::CHEVRON_UP_SVG,
-            13.0,
+            kit::scale_px(13.0),
             kit::rgba(p.accent),
         ));
 
     let header = container(
         button(header_row.width(Length::Fill))
             .width(Length::Fill)
-            .padding([5, 10])
+            .padding(kit::scale_pad([5, 10]))
             .style(move |_, status| kit::menu_row_style(status, p))
             .on_press(MenuAction::Close),
     )
@@ -492,6 +492,7 @@ pub struct PopoverDropdown<'a, T, Message> {
     width: Length,
     min_menu_width: f32,
     max_menu_height: f32,
+    touch_scale: f32,
     palette: ThemePalette,
     id: Option<Id>,
 }
@@ -508,6 +509,7 @@ where
         on_select: impl Fn(T) -> Message + 'a,
         palette: ThemePalette,
     ) -> Self {
+        let touch_scale = kit::active_touch_scale();
         let selected_index = options.iter().position(|o| o.selected);
         let trigger = build_trigger_element(&cfg, palette);
         let menu = build_menu_element(&cfg, &options, palette);
@@ -527,6 +529,7 @@ where
             width: cfg.width,
             min_menu_width: cfg.min_menu_width,
             max_menu_height: cfg.max_menu_height,
+            touch_scale,
             palette,
             id: None,
         }
@@ -790,6 +793,7 @@ where
             on_select: self.on_select.as_ref(),
             min_menu_width: self.min_menu_width,
             max_menu_height: self.max_menu_height,
+            touch_scale: self.touch_scale,
             palette: self.palette,
         })))
     }
@@ -880,16 +884,21 @@ impl Operation for ScrollMenuToY {
     }
 }
 
-fn measure_intrinsic_menu_width(renderer: &iced::Renderer, row_labels: &[(String, bool)]) -> f32 {
+fn measure_intrinsic_menu_width(
+    renderer: &iced::Renderer,
+    row_labels: &[(String, bool)],
+    touch_scale: f32,
+) -> f32 {
     use adv_text::Renderer as _;
     type P = <iced::Renderer as adv_text::Renderer>::Paragraph;
     let font = renderer.default_font();
+    let s = touch_scale.clamp(1.0, crate::responsive::MAX_CHROME_TOUCH_SCALE);
     let mut widest = 0.0_f32;
     for (label, has_badge) in row_labels {
         let para = P::with_text(adv_text::Text {
             content: label.as_str(),
             bounds: Size::INFINITE,
-            size: iced::Pixels(12.0),
+            size: iced::Pixels(12.0 * s),
             line_height: adv_text::LineHeight::default(),
             font,
             align_x: adv_text::Alignment::Left,
@@ -897,9 +906,8 @@ fn measure_intrinsic_menu_width(renderer: &iced::Renderer, row_labels: &[(String
             shaping: adv_text::Shaping::Auto,
             wrapping: adv_text::Wrapping::None,
         });
-        let badge_px = if *has_badge { 43.0 } else { 0.0 };
-        // Outer card padding (8) + button padding (20) + gap & trailing checkmark/chevron + scrollbar slack (36).
-        let needed = (para.min_width() + badge_px + 64.0).ceil();
+        let badge_px = if *has_badge { (43.0 * s).round() } else { 0.0 };
+        let needed = (para.min_width() + badge_px + (64.0 * s).round()).ceil();
         widest = widest.max(needed);
     }
     widest
@@ -915,6 +923,7 @@ struct PopoverDropdownOverlay<'a, 'b, T, Message> {
     on_select: &'b dyn Fn(T) -> Message,
     min_menu_width: f32,
     max_menu_height: f32,
+    touch_scale: f32,
     palette: ThemePalette,
 }
 
@@ -1066,7 +1075,8 @@ where
         let max_h = (bounds.height - POPOVER_MARGIN_PX * 2.0)
             .min(self.max_menu_height)
             .max(1.0);
-        let intrinsic_w = measure_intrinsic_menu_width(renderer, self.row_labels);
+        let intrinsic_w =
+            measure_intrinsic_menu_width(renderer, self.row_labels, self.touch_scale);
         let card_w = self
             .trigger_bounds
             .width

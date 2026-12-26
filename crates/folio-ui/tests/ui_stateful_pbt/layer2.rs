@@ -6630,3 +6630,129 @@ fn l2_settings_theme_dropdown_lists_all_six_options_and_follows_system_appearanc
     assert_eq!(app.settings.theme, ThemePreference::SystemDark);
     assert_eq!(app.active_theme(), PaperTheme::PaperLight);
 }
+
+#[test]
+fn l2_high_dpi_phone_scales_buttons_and_bubbles_while_desktop_stays_invariant() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (paths, _, _) = setup_fixtures(tmp.path(), false);
+    let mut app = boot_headless_app(
+        paths.settings_path.clone(),
+        paths.personal_dict_path.clone(),
+        paths.citations_db_path.clone(),
+        vec![paths.fixtures[0].clone()],
+    );
+    let base_font_px = app.typo.font_size_px;
+
+    // 1. Desktop 1280x800: scaling to 2.0x HiDPI leaves chrome widget bounds identical.
+    let desktop_vp = SIM_VIEWPORT;
+    let _ = app.update(Message::WindowResized(desktop_vp));
+    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.pump_focused_pane_frame(desktop_vp.width, desktop_vp.height);
+    let desk_1x_settings = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), desktop_vp, app.view());
+        sim.find(iced_test::selector::id("titlebar-toggle-settings"))
+            .expect("desktop settings 1x")
+            .bounds()
+    };
+    let _ = app.update(Message::WindowScaleFactorObserved(2.0));
+    assert!((app.responsive_metrics().touch_scale - 1.0).abs() < 1e-5);
+    let desk_2x_settings = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), desktop_vp, app.view());
+        sim.find(iced_test::selector::id("titlebar-toggle-settings"))
+            .expect("desktop settings 2x")
+            .bounds()
+    };
+    assert!(
+        (desk_2x_settings.width - desk_1x_settings.width).abs() < 0.5
+            && (desk_2x_settings.height - desk_1x_settings.height).abs() < 0.5,
+        "desktop HiDPI must not scale chrome targets: 1x={desk_1x_settings:?}, 2x={desk_2x_settings:?}"
+    );
+
+    // 2. Pixel 8 logical viewport (411x914): compare 1.0x vs 2.625x (420 dpi, ~20% larger).
+    let pixel8_vp = Size::new(411.0, 914.0);
+    let _ = app.update(Message::WindowResized(pixel8_vp));
+    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
+    app.type_in_block_at(0, 0, "Scale ");
+    let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
+
+    let measure_ids = [
+        "titlebar-toggle-outline",
+        TITLEBAR_FILE_MENU_ID,
+        TITLEBAR_UNDO_ID,
+        TITLEBAR_REDO_ID,
+        folio_ui::app::TITLEBAR_COMMAND_PALETTE_ID,
+        "titlebar-toggle-settings",
+        "titlebar-toggle-right-panel",
+        folio_ui::app::ACTIVE_BLOCK_HANDLE_PILL_ID,
+    ];
+    let bounds_at = |app: &FolioApp, id: &str| {
+        let mut sim = Simulator::with_size(IcedSettings::default(), pixel8_vp, app.view());
+        sim.find(iced_test::selector::id(id.to_owned()))
+            .unwrap_or_else(|e| panic!("missing {id:?}: {e:?}"))
+            .bounds()
+    };
+    let before_1x: Vec<(&str, iced::Rectangle)> = measure_ids
+        .iter()
+        .map(|&id| (id, bounds_at(&app, id)))
+        .collect();
+
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
+    let _ = app.pump_focused_pane_frame(pixel8_vp.width, pixel8_vp.height);
+    assert!(
+        (1.18..=1.22).contains(&app.responsive_metrics().touch_scale),
+        "Pixel 8 (2.625x) touch_scale should be ~1.20, got {}",
+        app.responsive_metrics().touch_scale
+    );
+    assert_eq!(
+        app.typo.font_size_px, base_font_px,
+        "manuscript prose font_size_px must remain unchanged at 2.625x"
+    );
+
+    let mut bar_rects = Vec::new();
+    for &(id, b1) in &before_1x {
+        let b2 = bounds_at(&app, id);
+        assert!(
+            b2.x >= -1.0
+                && b2.y >= -1.0
+                && b2.x + b2.width <= pixel8_vp.width + 1.0
+                && b2.y + b2.height <= pixel8_vp.height + 1.0,
+            "{id:?} clipped outside Pixel 8 viewport: {b2:?}"
+        );
+        let h_ratio = b2.height / b1.height;
+        let w_ratio = b2.width / b1.width;
+        assert!(
+            (1.12..=1.32).contains(&h_ratio) && (1.12..=1.32).contains(&w_ratio),
+            "{id:?} expected ~20% growth from 1x={b1:?} to 2.625x={b2:?} (w={w_ratio:.2}, h={h_ratio:.2})"
+        );
+        if id != folio_ui::app::ACTIVE_BLOCK_HANDLE_PILL_ID {
+            bar_rects.push((id, b2));
+        }
+    }
+    for i in 0..bar_rects.len() {
+        for j in (i + 1)..bar_rects.len() {
+            let (id_a, a) = bar_rects[i];
+            let (id_b, b) = bar_rects[j];
+            let horiz_overlap = a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5;
+            assert!(
+                !horiz_overlap,
+                "scaled bottom bar buttons {id_a:?} ({a:?}) and {id_b:?} ({b:?}) overlapped"
+            );
+        }
+    }
+
+    // Real interaction through the scaled Undo button still undoes the edit.
+    let edited_blocks = app.inspect_ui_state().active_doc_blocks.clone();
+    let msgs = {
+        let mut sim = Simulator::with_size(IcedSettings::default(), pixel8_vp, app.view());
+        let b = sim
+            .find(iced_test::selector::id(TITLEBAR_UNDO_ID))
+            .expect("scaled undo button")
+            .bounds();
+        sim.point_at(b.center());
+        let _ = sim.simulate(iced_test::simulator::click());
+        sim.into_messages().collect::<Vec<_>>()
+    };
+    assert!(apply_messages(&mut app, msgs) > 0);
+    assert_ne!(app.inspect_ui_state().active_doc_blocks, edited_blocks);
+}

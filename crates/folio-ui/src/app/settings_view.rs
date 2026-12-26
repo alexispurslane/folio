@@ -331,23 +331,10 @@ impl FolioApp {
 
         let screen: Element<'_, Message> = if self.overlay.is_settings_compact_detail_open() {
             let page_title = Self::settings_tab_title(self.chrome.settings_tab);
-            let back_btn = container(
-                button(
-                    row![
-                        icons::icon_svg(icons::CHEVRON_LEFT_SVG, 16.0, kit::rgba(p.accent)),
-                        text("Settings")
-                            .size(13.5)
-                            .wrapping(text::Wrapping::None)
-                            .color(kit::rgba(p.accent)),
-                    ]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-                )
-                .padding([8, 8])
-                .style(move |_, status| kit::menu_row_style(status, p))
-                .on_press(Message::SettingsNavigateBack),
-            )
-            .id(Id::new(super::SETTINGS_BACK_BUTTON_ID));
+            let back_btn = kit::with_id(
+                super::SETTINGS_BACK_BUTTON_ID,
+                kit::back_nav_button("Settings", Message::SettingsNavigateBack, p),
+            );
 
             let title_layer = container(
                 text(page_title)

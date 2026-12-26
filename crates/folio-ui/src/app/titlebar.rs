@@ -133,6 +133,10 @@ impl FolioApp {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
+        kit::with_touch_scale(self.responsive_metrics().touch_scale, || self.view_inner())
+    }
+
+    fn view_inner(&self) -> Element<'_, Message> {
         let base = self.view_base_shell();
 
         let empty_slot = || -> Element<'_, Message> {
@@ -595,30 +599,24 @@ impl FolioApp {
         } else {
             icons::CHEVRON_DOWN_SVG
         };
-        let file_btn = if compact {
-            button(
-                row![
-                    icons::icon_svg(icons::FILE_TEXT_SVG, 15.0, file_fg),
-                    icons::icon_svg(chevron, 11.0, file_fg),
-                ]
-                .spacing(1)
-                .align_y(Alignment::Center),
-            )
-            .padding(icon_pad)
+        let pad = if compact {
+            icon_pad
+        } else if resp.uses_bottom_bar() {
+            [9, 9]
         } else {
-            let pad = if resp.uses_bottom_bar() { [9, 9] } else { [5, 9] };
-            button(
-                row![
-                    text("File").size(12.5).color(file_fg),
-                    icons::icon_svg(chevron, 12.0, file_fg),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding(pad)
-        }
-        .style(move |_, status| kit::chrome_toggle_style(file_menu_open, status, p))
-        .on_press(Message::ToggleFileMenu);
+            [5, 9]
+        };
+        let file_btn = kit::chrome_menu_button(
+            kit::ChromeMenuButtonSpec {
+                compact,
+                chevron_svg: chevron,
+                fg: file_fg,
+                active: file_menu_open,
+                padding: pad,
+                on_press: Message::ToggleFileMenu,
+            },
+            p,
+        );
         kit::with_id(super::TITLEBAR_FILE_MENU_ID, file_btn)
     }
 
@@ -652,14 +650,20 @@ impl FolioApp {
             let outline_active = self.settings.panels.outline_open;
             bar = bar.push(kit::with_id(
                 "titlebar-toggle-outline",
-                button(icons::icon_svg(
-                    icons::PANEL_LEFT_SVG,
-                    16.0,
-                    kit::rgba_alpha(if outline_active { p.accent } else { p.muted_ink }, veil),
-                ))
-                .padding(icon_pad)
-                .style(move |_, status| kit::chrome_toggle_style(outline_active, status, p))
-                .on_press(Message::ToggleOutline),
+                kit::chrome_icon_button(
+                    kit::ChromeIconButtonSpec {
+                        svg_bytes: icons::PANEL_LEFT_SVG,
+                        size: 16.0,
+                        color: kit::rgba_alpha(
+                            if outline_active { p.accent } else { p.muted_ink },
+                            veil,
+                        ),
+                        active: outline_active,
+                        padding: icon_pad,
+                        on_press: Some(Message::ToggleOutline),
+                    },
+                    p,
+                ),
             ));
         }
 
@@ -776,26 +780,40 @@ impl FolioApp {
         } else {
             Self::disabled_toolbar_icon_color(active_theme, veil)
         };
-        let mut undo_btn = button(icons::icon_svg(icons::UNDO_SVG, 15.0, undo_col))
-            .padding(icon_pad)
-            .style(move |_, status| kit::chrome_toggle_style(false, status, p));
-        if can_undo {
-            undo_btn = undo_btn.on_press(Message::ContextUndo);
-        }
-        bar = bar.push(kit::with_id(super::TITLEBAR_UNDO_ID, undo_btn));
+        bar = bar.push(kit::with_id(
+            super::TITLEBAR_UNDO_ID,
+            kit::chrome_icon_button(
+                kit::ChromeIconButtonSpec {
+                    svg_bytes: icons::UNDO_SVG,
+                    size: 15.0,
+                    color: undo_col,
+                    active: false,
+                    padding: icon_pad,
+                    on_press: can_undo.then_some(Message::ContextUndo),
+                },
+                p,
+            ),
+        ));
 
         let redo_col = if can_redo {
             kit::rgba_alpha(p.ink, veil)
         } else {
             Self::disabled_toolbar_icon_color(active_theme, veil)
         };
-        let mut redo_btn = button(icons::icon_svg(icons::REDO_SVG, 15.0, redo_col))
-            .padding(icon_pad)
-            .style(move |_, status| kit::chrome_toggle_style(false, status, p));
-        if can_redo {
-            redo_btn = redo_btn.on_press(Message::ContextRedo);
-        }
-        bar.push(kit::with_id(super::TITLEBAR_REDO_ID, redo_btn))
+        bar.push(kit::with_id(
+            super::TITLEBAR_REDO_ID,
+            kit::chrome_icon_button(
+                kit::ChromeIconButtonSpec {
+                    svg_bytes: icons::REDO_SVG,
+                    size: 15.0,
+                    color: redo_col,
+                    active: false,
+                    padding: icon_pad,
+                    on_press: can_redo.then_some(Message::ContextRedo),
+                },
+                p,
+            ),
+        ))
     }
 
     fn push_titlebar_right_controls<'a>(
@@ -817,41 +835,35 @@ impl FolioApp {
             let palette_open = self.overlay.as_command_palette().is_some();
             bar = bar.push(kit::with_id(
                 super::TITLEBAR_COMMAND_PALETTE_ID,
-                button(icons::icon_svg(
-                    icons::SEARCH_SVG,
-                    16.0,
-                    kit::rgba_alpha(if palette_open { p.accent } else { p.muted_ink }, veil),
-                ))
-                .padding(icon_pad)
-                .style(move |_, status| kit::chrome_toggle_style(palette_open, status, p))
-                .on_press(Message::Palette(PaletteMessage::Open)),
+                kit::chrome_icon_button(
+                    kit::ChromeIconButtonSpec {
+                        svg_bytes: icons::SEARCH_SVG,
+                        size: 16.0,
+                        color: kit::rgba_alpha(
+                            if palette_open { p.accent } else { p.muted_ink },
+                            veil,
+                        ),
+                        active: palette_open,
+                        padding: icon_pad,
+                        on_press: Some(Message::Palette(PaletteMessage::Open)),
+                    },
+                    p,
+                ),
             ));
         }
 
         if self.is_publish_available() {
-            let mut fg = kit::on_accent_color(p);
-            fg.a *= veil;
-            let publish_btn = if compact {
-                button(icons::icon_svg(icons::GLOBE_SVG, 15.0, fg)).padding(icon_pad)
-            } else {
-                button(
-                    text("Publish")
-                        .size(11.5)
-                        .wrapping(text::Wrapping::None)
-                        .color(fg),
-                )
-                .padding([5, 11])
-            }
-            .style(move |_, status| {
-                let mut st = kit::primary_button_style(status, p);
-                if let Some(Background::Color(ref mut c)) = st.background {
-                    c.a *= veil;
-                }
-                st.text_color.a *= veil;
-                st.border.color.a *= veil;
-                st
-            })
-            .on_press(Message::Integrations(IntegrationsAction::OpenPublishDialog));
+            let publish_btn = kit::chrome_primary_button(
+                kit::ChromePrimaryButtonSpec {
+                    compact,
+                    compact_icon: icons::GLOBE_SVG,
+                    label: "Publish",
+                    veil,
+                    compact_padding: icon_pad,
+                    on_press: Message::Integrations(IntegrationsAction::OpenPublishDialog),
+                },
+                p,
+            );
             bar = bar.push(kit::with_id(TITLEBAR_PUBLISH_ID, publish_btn));
         }
 
@@ -859,8 +871,18 @@ impl FolioApp {
             let workbench_active =
                 self.settings.panels.outline_open || self.settings.panels.right_panel_open;
             let wb_fg = kit::rgba_alpha(if workbench_active { p.accent } else { p.muted_ink }, veil);
-            let workbench_btn = if compact {
-                button(icons::icon_svg(icons::WORKBENCH_SVG, 15.0, wb_fg)).padding(icon_pad)
+            let workbench_btn: Element<'_, Message> = if compact {
+                kit::chrome_icon_button(
+                    kit::ChromeIconButtonSpec {
+                        svg_bytes: icons::WORKBENCH_SVG,
+                        size: 15.0,
+                        color: wb_fg,
+                        active: workbench_active,
+                        padding: icon_pad,
+                        on_press: Some(Message::ToggleWorkbench),
+                    },
+                    p,
+                )
             } else {
                 button(
                     row![
@@ -874,23 +896,30 @@ impl FolioApp {
                     .align_y(Alignment::Center),
                 )
                 .padding([5, 8])
-            }
-            .style(move |_, status| kit::chrome_toggle_style(workbench_active, status, p))
-            .on_press(Message::ToggleWorkbench);
+                .style(move |_, status| kit::chrome_toggle_style(workbench_active, status, p))
+                .on_press(Message::ToggleWorkbench)
+                .into()
+            };
             bar = bar.push(kit::with_id(TITLEBAR_WORKBENCH_ID, workbench_btn));
         }
 
         let settings_active = self.overlay.is_settings();
         bar = bar.push(kit::with_id(
             "titlebar-toggle-settings",
-            button(icons::icon_svg(
-                icons::SETTINGS_SVG,
-                16.0,
-                kit::rgba_alpha(if settings_active { p.accent } else { p.muted_ink }, veil),
-            ))
-            .padding(icon_pad)
-            .style(move |_, status| kit::chrome_toggle_style(settings_active, status, p))
-            .on_press(Message::ToggleSettings),
+            kit::chrome_icon_button(
+                kit::ChromeIconButtonSpec {
+                    svg_bytes: icons::SETTINGS_SVG,
+                    size: 16.0,
+                    color: kit::rgba_alpha(
+                        if settings_active { p.accent } else { p.muted_ink },
+                        veil,
+                    ),
+                    active: settings_active,
+                    padding: icon_pad,
+                    on_press: Some(Message::ToggleSettings),
+                },
+                p,
+            ),
         ));
 
         let right_docked_open = self.settings.panels.right_panel_open
@@ -899,14 +928,20 @@ impl FolioApp {
             let right_active = self.settings.panels.right_panel_open;
             bar = bar.push(kit::with_id(
                 "titlebar-toggle-right-panel",
-                button(icons::icon_svg(
-                    icons::PANEL_RIGHT_SVG,
-                    16.0,
-                    kit::rgba_alpha(if right_active { p.accent } else { p.muted_ink }, veil),
-                ))
-                .padding(icon_pad)
-                .style(move |_, status| kit::chrome_toggle_style(right_active, status, p))
-                .on_press(Message::ToggleRightPanel),
+                kit::chrome_icon_button(
+                    kit::ChromeIconButtonSpec {
+                        svg_bytes: icons::PANEL_RIGHT_SVG,
+                        size: 16.0,
+                        color: kit::rgba_alpha(
+                            if right_active { p.accent } else { p.muted_ink },
+                            veil,
+                        ),
+                        active: right_active,
+                        padding: icon_pad,
+                        on_press: Some(Message::ToggleRightPanel),
+                    },
+                    p,
+                ),
             ));
             if !crate::platform::uses_host_chrome() {
                 if !compact {
@@ -969,14 +1004,17 @@ impl FolioApp {
         } else {
             [6, 7]
         };
-        let plus_btn = button(icons::icon_svg(
-            icons::PLUS_SVG,
-            14.0,
-            kit::rgba_alpha(p.muted_ink, veil),
-        ))
-        .padding(pad)
-        .style(move |_, status| kit::chrome_toggle_style(false, status, p))
-        .on_press(Message::NewTabInPane(pane_id));
+        let plus_btn = kit::chrome_icon_button(
+            kit::ChromeIconButtonSpec {
+                svg_bytes: icons::PLUS_SVG,
+                size: 14.0,
+                color: kit::rgba_alpha(p.muted_ink, veil),
+                active: false,
+                padding: pad,
+                on_press: Some(Message::NewTabInPane(pane_id)),
+            },
+            p,
+        );
         container(plus_btn)
             .id(Id::from(format!("pane-new-tab-{}", pane_id.0)))
             .into()
@@ -986,7 +1024,7 @@ impl FolioApp {
         let resp = self.responsive_metrics();
         let compact = resp.is_compact_center_titlebar();
         let narrow_center = resp.is_narrow_center_titlebar();
-        let icon_pad_h = f32::from(titlebar_icon_pad(resp)[1]) * 2.0;
+        let icon_pad = titlebar_icon_pad(resp);
         let spacing = if resp.window_size.width < 360.0 {
             1.0
         } else if narrow_center {
@@ -1003,30 +1041,31 @@ impl FolioApp {
         } else {
             20.0
         };
-        // Outline, File (icon + chevron), Undo, Redo, optional Command Palette, optional Publish,
-        // optional Workbench, Settings, Right panel, optional host-less Window Close, New-tab '+'.
+        let icon16_w = kit::chrome_icon_footprint_w(16.0, icon_pad);
+        let icon15_w = kit::chrome_icon_footprint_w(15.0, icon_pad);
+        let file_w = kit::chrome_icon_footprint_w(26.0, icon_pad) + 1.0;
+        let plus_w = kit::chrome_icon_footprint_w(14.0, [8, 5]);
         let mut sibling_w = side_pad
-            + (16.0 + icon_pad_h) // outline
-            + (15.0 + 1.0 + 11.0 + icon_pad_h) // file icon + chevron
-            + (15.0 + icon_pad_h) * 2.0 // undo + redo
-            + (16.0 + icon_pad_h) * 2.0 // settings + right panel
-            + (14.0 + 10.0) // new-tab '+' button
+            + icon16_w // outline
+            + file_w // file icon + chevron
+            + icon15_w * 2.0 // undo + redo
+            + icon16_w * 2.0 // settings + right panel
+            + plus_w // new-tab '+' button
             + 4.0 // FittedTabStrip spacing before '+'
             + spacing * 8.0;
         if compact {
-            sibling_w += 16.0 + icon_pad_h + spacing;
+            sibling_w += icon16_w + spacing;
         }
         if self.is_publish_available() {
-            sibling_w += (if compact { 15.0 + icon_pad_h } else { 64.0 }) + spacing;
+            sibling_w += (if compact { icon15_w } else { 64.0 }) + spacing;
         }
-        if !narrow_center {
-            sibling_w += (if compact { 15.0 + icon_pad_h } else { 88.0 }) + spacing;
+        if !narrow_center && !resp.is_phone_layout() {
+            sibling_w += (if compact { icon15_w } else { 88.0 }) + spacing;
         }
         if !crate::platform::uses_host_chrome() {
             sibling_w += 22.0 + spacing;
         }
         let scroller_w = (resp.window_size.width - sibling_w).max(52.0);
-        // Pill padding [5, 6] (12) + spacing (3) + close button (15) + optional dot (10).
         let overhead = 30.0 + if has_dot { 10.0 } else { 0.0 };
         (scroller_w - overhead).clamp(24.0, 96.0)
     }
@@ -1062,11 +1101,6 @@ impl FolioApp {
             } else {
                 kit::rgba_alpha(p.muted_ink, 0.65)
             };
-            let close_icon = icons::icon_svg(
-                icons::CLOSE_SVG,
-                10.5,
-                kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 * veil } else { 0.55 }),
-            );
             let save_dot = self.view_tab_save_dot(entry.tab_id, entry.save_state, veil);
             let title_el: Element<'_, Message> = if compact_phone_tabs {
                 let max_w = self.phone_tab_title_max_width(save_dot.is_some());
@@ -1086,12 +1120,17 @@ impl FolioApp {
             if let Some(dot) = save_dot {
                 pill_content = pill_content.push(dot);
             }
-            let close_btn = container(
-                button(close_icon)
-                    .padding(if compact_phone_tabs { [2, 2] } else { [2, 3] })
-                    .style(move |_, status| kit::menu_row_style(status, p))
-                    .on_press(Message::CloseTab(pane_id, idx)),
-            )
+            let close_btn = container(kit::chrome_icon_button(
+                kit::ChromeIconButtonSpec {
+                    svg_bytes: icons::CLOSE_SVG,
+                    size: 10.5,
+                    color: kit::rgba_alpha(p.muted_ink, if is_focused { 0.85 * veil } else { 0.55 }),
+                    active: false,
+                    padding: if compact_phone_tabs { [2, 2] } else { [2, 3] },
+                    on_press: Some(Message::CloseTab(pane_id, idx)),
+                },
+                p,
+            ))
             .id(Id::from(format!("tab-close-{}-{idx}", pane_id.0)));
             pill_content = pill_content.push(close_btn);
 

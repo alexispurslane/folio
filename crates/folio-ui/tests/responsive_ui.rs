@@ -28,10 +28,11 @@ use folio_ui::command_palette::{
     PaletteCommandId, PaletteMessage, PaneSplitPolicy, command_unavailable_reason,
 };
 use folio_ui::{
-    DropZone, FolioApp, PaneNode, ResponsiveMetrics, SidebarPlacement, SplitAxis,
-    WORDSTAR_RAIL_DECK_ID, WORDSTAR_SLOT_DUPLICATE_ID, WORDSTAR_SLOT_INSERT_BELOW_ID,
-    WORDSTAR_SLOT_MOVE_DOWN_ID, WORDSTAR_SLOT_MOVE_UP_ID, WORDSTAR_SLOT_PASTE_ID,
-    WORDSTAR_SLOT_REDO_ID, WORDSTAR_SLOT_TURN_INTO_ID, WORDSTAR_SLOT_UNDO_ID,
+    ChromeInputMode, DropZone, FolioApp, MAX_CHROME_TOUCH_SCALE, PaneNode, ResponsiveMetrics,
+    SidebarPlacement, SplitAxis, WORDSTAR_RAIL_DECK_ID, WORDSTAR_SLOT_DUPLICATE_ID,
+    WORDSTAR_SLOT_INSERT_BELOW_ID, WORDSTAR_SLOT_MOVE_DOWN_ID, WORDSTAR_SLOT_MOVE_UP_ID,
+    WORDSTAR_SLOT_PASTE_ID, WORDSTAR_SLOT_REDO_ID, WORDSTAR_SLOT_TURN_INTO_ID,
+    WORDSTAR_SLOT_UNDO_ID, compute_chrome_touch_scale,
 };
 use iced::{Point, Rectangle, Settings as IcedSettings, Size};
 use iced_test::{Simulator, selector};
@@ -321,6 +322,73 @@ proptest! {
         prop_assert!(lo.overlay_sidebar_width <= hi.overlay_sidebar_width);
         prop_assert!(lo.clamp_modal_size(740.0, 636.0).0 <= hi.clamp_modal_size(740.0, 636.0).0);
         prop_assert!(lo.clamp_popover_width(540.0) <= hi.clamp_popover_width(540.0));
+    }
+
+    #[test]
+    fn pbt_chrome_touch_scale_is_bounded_monotonic_and_desktop_invariant(
+        width in 280.0f32..=3840.0,
+        height in 240.0f32..=2160.0,
+        left_open in any::<bool>(),
+        right_open in any::<bool>(),
+        is_touch_input in any::<bool>(),
+        s_a in prop_oneof![
+            Just(f32::NAN),
+            Just(f32::INFINITY),
+            Just(f32::NEG_INFINITY),
+            -4.0f32..=6.0,
+        ],
+        s_b in 0.5f32..=6.0,
+    ) {
+        // Desktop pointer sessions never scale chrome regardless of DPI.
+        prop_assert_eq!(compute_chrome_touch_scale(false, s_a), 1.0);
+        prop_assert_eq!(compute_chrome_touch_scale(false, s_b), 1.0);
+
+        let touch_a = compute_chrome_touch_scale(true, s_a);
+        let touch_b = compute_chrome_touch_scale(true, s_b);
+        prop_assert!(touch_a.is_finite() && (1.0..=MAX_CHROME_TOUCH_SCALE).contains(&touch_a));
+        prop_assert!(touch_b.is_finite() && (1.0..=MAX_CHROME_TOUCH_SCALE).contains(&touch_b));
+
+        if !s_a.is_finite() || s_a <= 1.0 {
+            prop_assert_eq!(touch_a, 1.0);
+        } else {
+            let (lo_s, hi_s) = if s_a <= s_b { (s_a, s_b) } else { (s_b, s_a) };
+            prop_assert!(
+                compute_chrome_touch_scale(true, lo_s) <= compute_chrome_touch_scale(true, hi_s) + 1e-6,
+                "touch scale must be non-decreasing in display_scale_factor: {lo_s} -> {hi_s}"
+            );
+        }
+
+        // Pixel 8 (420 dpi, 2.625x) lands right around +20%.
+        let pixel8_scale = compute_chrome_touch_scale(true, 2.625);
+        prop_assert!((1.18..=1.22).contains(&pixel8_scale));
+
+        let input_mode = if is_touch_input {
+            ChromeInputMode::Touch
+        } else {
+            ChromeInputMode::Pointer
+        };
+        let m = ResponsiveMetrics::from_window_with_scale(
+            Size::new(width, height),
+            left_open,
+            right_open,
+            input_mode,
+            s_b,
+        );
+        let expected_touch_chrome = m.is_phone_layout() || is_touch_input;
+        prop_assert!(
+            (m.touch_scale - compute_chrome_touch_scale(expected_touch_chrome, s_b)).abs() < 1e-6
+        );
+        if !expected_touch_chrome {
+            prop_assert_eq!(m.touch_scale, 1.0);
+        }
+        let m_1x = ResponsiveMetrics::from_window_with_scale(
+            Size::new(width, height),
+            left_open,
+            right_open,
+            input_mode,
+            1.0,
+        );
+        prop_assert!(m.titlebar_height() >= m_1x.titlebar_height());
     }
 }
 
@@ -2278,4 +2346,231 @@ fn desktop_keyboard_shortcut_hints_hide_on_phone_and_touch_and_stay_on_desktop()
         tap_streak: 1,
     }));
     check_surface_hints(&mut app, VP_TABLET, false, "touch tablet");
+}
+
+#[test]
+fn bdd_with_touch_scale_restores_on_return_unwind_and_isolates_threads() {
+    assert_eq!(folio_ui::kit::active_touch_scale(), 1.0);
+
+    // Nested scopes clamp to [1.0, MAX_CHROME_TOUCH_SCALE] and restore on exit.
+    let inner_seen = folio_ui::kit::with_touch_scale(1.2, || {
+        assert!((folio_ui::kit::active_touch_scale() - 1.2).abs() < 1e-5);
+        let nested = folio_ui::kit::with_touch_scale(9.0, || {
+            let s = folio_ui::kit::active_touch_scale();
+            assert!((s - MAX_CHROME_TOUCH_SCALE).abs() < 1e-5);
+            s
+        });
+        assert!((folio_ui::kit::active_touch_scale() - 1.2).abs() < 1e-5);
+        let sanitized_nan = folio_ui::kit::with_touch_scale(f32::NAN, folio_ui::kit::active_touch_scale);
+        assert_eq!(sanitized_nan, 1.0);
+        nested
+    });
+    assert!((inner_seen - MAX_CHROME_TOUCH_SCALE).abs() < 1e-5);
+    assert_eq!(folio_ui::kit::active_touch_scale(), 1.0);
+
+    // Panic unwind must restore prior scale so subsequent views are never poisoned.
+    let res = std::panic::catch_unwind(|| {
+        folio_ui::kit::with_touch_scale(1.22, || {
+            assert!((folio_ui::kit::active_touch_scale() - 1.22).abs() < 1e-5);
+            panic!("simulated view panic");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(folio_ui::kit::active_touch_scale(), 1.0);
+
+    // Thread isolation: setting scale on one thread never affects another thread.
+    folio_ui::kit::with_touch_scale(1.2, || {
+        let other = std::thread::spawn(folio_ui::kit::active_touch_scale)
+            .join()
+            .expect("worker thread");
+        assert_eq!(other, 1.0);
+        assert!((folio_ui::kit::active_touch_scale() - 1.2).abs() < 1e-5);
+    });
+    assert_eq!(folio_ui::kit::active_touch_scale(), 1.0);
+}
+
+fn assert_phone_chrome_non_overlapping_at(app: &mut FolioApp, vp: Size, scale: f32) {
+    resize_app(app, vp);
+    let _ = app.update(Message::WindowScaleFactorObserved(scale));
+    let _ = app.pump_focused_pane_frame(vp.width, vp.height);
+
+    let bar_ids = [
+        "titlebar-toggle-outline",
+        TITLEBAR_FILE_MENU_ID,
+        TITLEBAR_UNDO_ID,
+        TITLEBAR_REDO_ID,
+        TITLEBAR_COMMAND_PALETTE_ID,
+        "titlebar-toggle-settings",
+        "titlebar-toggle-right-panel",
+    ];
+    let mut rects = Vec::new();
+    for id in bar_ids {
+        let b = find_id_bounds(app, vp, id);
+        assert_bounds_inside_viewport(id, b, vp);
+        rects.push((id, b));
+    }
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let (a_id, a) = rects[i];
+            let (b_id, b) = rects[j];
+            assert!(
+                !(a.x < b.x + b.width - 0.5 && b.x < a.x + a.width - 0.5),
+                "bottom bar overlap at {vp:?} @{scale}x between {a_id} ({a:?}) and {b_id} ({b:?})"
+            );
+        }
+    }
+    assert_bounds_inside_viewport(
+        "Bubble A",
+        find_id_bounds(app, vp, ACTIVE_BLOCK_HANDLE_PILL_ID),
+        vp,
+    );
+}
+
+#[test]
+fn bdd_high_dpi_phone_scales_kit_controls_bubbles_and_menus_without_clipping_across_viewports() {
+    let (_dir, mut app) = boot_app_with_text(
+        "# Heading\n\nFirst paragraph with selectable words for touch toolbar checks.\n\nSecond paragraph.",
+    );
+    let pid = app.workspace.focused_pane;
+    let base_font_px = app.typo.font_size_px;
+
+    // Pixel 8 (411x914): compare 1.0x vs 2.625x across Bubble A, Bubble C, Settings, and BlockMenu.
+    let pixel8 = Size::new(411.0, 914.0);
+    resize_app(&mut app, pixel8);
+    let _ = app.update(Message::WindowScaleFactorObserved(1.0));
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+
+    // Bubble A (active block floating bubble)
+    let bubble_a_1x = find_id_bounds(&app, pixel8, ACTIVE_BLOCK_HANDLE_PILL_ID);
+    let delete_btn_1x = find_id_bounds(&app, pixel8, folio_ui::kit::BLOCK_BUBBLE_DELETE_ID);
+
+    // Bubble C (inline text selection floating bubble)
+    app.set_active_cursor_and_mark(
+        folio_core::DocPos::new(1, 15),
+        Some(folio_core::DocPos::new(1, 0)),
+    );
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+    let bubble_c_1x = find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_TOOLBAR_ID);
+    let bold_btn_1x = find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_BOLD_BUTTON_ID);
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(1, 0), None);
+
+    // Settings Typography controls (dropdown, stepper, back button, close button)
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+    let theme_dd_1x = find_id_bounds(&app, pixel8, "settings-theme");
+    let back_1x = find_id_bounds(&app, pixel8, SETTINGS_BACK_BUTTON_ID);
+    let close_1x = find_id_bounds(&app, pixel8, "settings-close");
+    let _ = app.update(Message::CloseSettings);
+
+    // Settings Writing checkbox
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Writing));
+    let confirm_chk_1x = find_id_bounds(&app, pixel8, folio_ui::app::SETTINGS_CONFIRM_BLOCK_DELETE_ID);
+    let _ = app.update(Message::CloseSettings);
+
+    // BlockMenu sheet rows
+    let _ = app.update(Message::BlockGripperPress(pid, 1, 120.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    let flag_row_1x = find_id_bounds(&app, pixel8, folio_ui::app::BLOCK_MENU_FLAG_TODO_ID);
+    let _ = app.update(Message::DismissOverlay);
+
+    // Switch to Pixel 8 native 420 dpi (2.625x)
+    let _ = app.update(Message::WindowScaleFactorObserved(2.625));
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+    assert_eq!(app.typo.font_size_px, base_font_px);
+
+    let assert_scaled = |label: &str, b1: Rectangle, b2: Rectangle, check_w: bool| {
+        assert_bounds_inside_viewport(label, b2, pixel8);
+        let hr = b2.height / b1.height;
+        assert!(
+            (1.12..=1.35).contains(&hr),
+            "{label}: expected ~20% height growth (1x={b1:?}, 2.625x={b2:?}, ratio={hr:.2})"
+        );
+        if check_w {
+            let wr = b2.width / b1.width;
+            assert!(
+                (1.12..=1.35).contains(&wr),
+                "{label}: expected ~20% width growth (1x={b1:?}, 2.625x={b2:?}, ratio={wr:.2})"
+            );
+        }
+    };
+
+    assert_scaled(
+        "Bubble A",
+        bubble_a_1x,
+        find_id_bounds(&app, pixel8, ACTIVE_BLOCK_HANDLE_PILL_ID),
+        true,
+    );
+    assert_scaled(
+        "Bubble A Delete",
+        delete_btn_1x,
+        find_id_bounds(&app, pixel8, folio_ui::kit::BLOCK_BUBBLE_DELETE_ID),
+        true,
+    );
+
+    app.set_active_cursor_and_mark(
+        folio_core::DocPos::new(1, 15),
+        Some(folio_core::DocPos::new(1, 0)),
+    );
+    let _ = app.pump_focused_pane_frame(pixel8.width, pixel8.height);
+    assert_scaled(
+        "Bubble C",
+        bubble_c_1x,
+        find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_TOOLBAR_ID),
+        true,
+    );
+    assert_scaled(
+        "Bubble C Bold",
+        bold_btn_1x,
+        find_id_bounds(&app, pixel8, folio_ui::app::SELECTION_BOLD_BUTTON_ID),
+        true,
+    );
+    app.set_active_cursor_and_mark(folio_core::DocPos::new(1, 0), None);
+
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Typography));
+    assert_scaled(
+        "Settings Theme dropdown",
+        theme_dd_1x,
+        find_id_bounds(&app, pixel8, "settings-theme"),
+        false,
+    );
+    assert_scaled(
+        "Settings Back button",
+        back_1x,
+        find_id_bounds(&app, pixel8, SETTINGS_BACK_BUTTON_ID),
+        true,
+    );
+    assert_scaled(
+        "Settings Close button",
+        close_1x,
+        find_id_bounds(&app, pixel8, "settings-close"),
+        true,
+    );
+    let _ = app.update(Message::CloseSettings);
+
+    let _ = app.update(Message::OpenSettingsTab(SettingsTab::Writing));
+    assert_scaled(
+        "Settings Confirm delete checkbox",
+        confirm_chk_1x,
+        find_id_bounds(&app, pixel8, folio_ui::app::SETTINGS_CONFIRM_BLOCK_DELETE_ID),
+        false,
+    );
+    let _ = app.update(Message::CloseSettings);
+
+    let _ = app.update(Message::BlockGripperPress(pid, 1, 120.0, 180.0));
+    let _ = app.update(Message::BlockDragRelease);
+    assert_scaled(
+        "BlockMenu Todo flag row",
+        flag_row_1x,
+        find_id_bounds(&app, pixel8, folio_ui::app::BLOCK_MENU_FLAG_TODO_ID),
+        false,
+    );
+    let _ = app.update(Message::DismissOverlay);
+
+    // Zero clipping / zero bottom-bar overlap across compact, small, and landscape high-DPI phones.
+    for (vp, scale) in [
+        (Size::new(360.0, 740.0), 3.0_f32),
+        (VP_SMALL_PHONE, 2.0_f32),
+        (VP_LANDSCAPE, 2.625_f32),
+    ] {
+        assert_phone_chrome_non_overlapping_at(&mut app, vp, scale);
+    }
 }

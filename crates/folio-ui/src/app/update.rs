@@ -800,12 +800,7 @@ impl FolioApp {
             }
             Message::PlatformSafeInsetsChanged(insets) => self.handle_safe_insets_changed(insets),
             Message::WindowScaleFactorObserved(scale) => {
-                if scale.is_finite() && scale > 0.0 {
-                    self.services
-                        .observed_scale
-                        .store(scale.clamp(0.5, 4.0).to_bits(), Ordering::Relaxed);
-                }
-                Task::none()
+                self.handle_window_scale_factor_observed(scale)
             }
             Message::WindowSystemMenu => {
                 self.overlay.close_file_menu();

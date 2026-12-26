@@ -713,9 +713,29 @@ pub fn compute_clipboard_pill_layout(
     has_handles: bool,
     segment_widths: &[(ClipboardAction, f32)],
 ) -> Option<ClipboardPillLayout> {
+    compute_clipboard_pill_layout_with_height(
+        anchor_x,
+        field_bounds,
+        safe_viewport,
+        (has_handles, PILL_HEIGHT_PX),
+        segment_widths,
+    )
+}
+
+/// Variant of [`compute_clipboard_pill_layout`] accepting an explicit touch-scaled pill height.
+#[must_use]
+pub(crate) fn compute_clipboard_pill_layout_with_height(
+    anchor_x: f32,
+    field_bounds: Rectangle,
+    safe_viewport: Rectangle,
+    pill_opts: (bool, f32),
+    segment_widths: &[(ClipboardAction, f32)],
+) -> Option<ClipboardPillLayout> {
     if segment_widths.is_empty() {
         return None;
     }
+    let (has_handles, raw_pill_h) = pill_opts;
+    let pill_h = raw_pill_h.max(PILL_HEIGHT_PX);
     let dividers_w = segment_widths.len().saturating_sub(1) as f32 * PILL_DIVIDER_PX;
     let total_w: f32 = segment_widths
         .iter()
@@ -729,8 +749,8 @@ pub fn compute_clipboard_pill_layout(
     let pill_x = (anchor_x - total_w * 0.5).clamp(min_x, max_x);
 
     let min_y = safe_viewport.y + margin;
-    let max_y = (safe_viewport.y + safe_viewport.height - PILL_HEIGHT_PX - margin).max(min_y);
-    let above_y = field_bounds.y - PILL_GAP_ABOVE_PX - PILL_HEIGHT_PX;
+    let max_y = (safe_viewport.y + safe_viewport.height - pill_h - margin).max(min_y);
+    let above_y = field_bounds.y - PILL_GAP_ABOVE_PX - pill_h;
     let pill_y = if above_y >= min_y {
         above_y.clamp(min_y, max_y)
     } else {
@@ -748,13 +768,13 @@ pub fn compute_clipboard_pill_layout(
         let seg_w = width.max(1.0);
         segments.push(PillSegmentRect {
             action,
-            rect: Rectangle::new(Point::new(cursor_x, pill_y), Size::new(seg_w, PILL_HEIGHT_PX)),
+            rect: Rectangle::new(Point::new(cursor_x, pill_y), Size::new(seg_w, pill_h)),
         });
         cursor_x += seg_w + PILL_DIVIDER_PX;
     }
 
     Some(ClipboardPillLayout {
-        bounds: Rectangle::new(Point::new(pill_x, pill_y), Size::new(total_w, PILL_HEIGHT_PX)),
+        bounds: Rectangle::new(Point::new(pill_x, pill_y), Size::new(total_w, pill_h)),
         segments,
     })
 }

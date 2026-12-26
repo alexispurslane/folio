@@ -230,6 +230,7 @@ pub struct FolioTextInput<'a, Message> {
     size: Pixels,
     padding: Padding,
     width: Length,
+    touch_scale: f32,
     security: FieldSecurity,
     frame: FieldFrame,
     on_input: Option<Box<dyn Fn(String) -> Message + 'a>>,
@@ -246,9 +247,10 @@ impl<'a, Message: Clone + 'a> FolioTextInput<'a, Message> {
             placeholder,
             value: FieldBuffer::new(value),
             palette,
-            size: Pixels(12.5),
-            padding: Padding::from([6, 9]),
+            size: Pixels(kit::scale_px(12.5)),
+            padding: Padding::from(kit::scale_pad([6, 9])),
             width: Length::Fill,
+            touch_scale: kit::active_touch_scale(),
             security: FieldSecurity::Plain,
             frame: FieldFrame::Bordered,
             on_input: None,
@@ -282,15 +284,18 @@ impl<'a, Message: Clone + 'a> FolioTextInput<'a, Message> {
         self
     }
 
-    /// Sets the font size in logical pixels (default `12.5`).
+    /// Sets the font size in logical pixels (default `12.5`, touch-scaled internally by `kit`).
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
-        self.size = size.into();
+        let base = size.into().0;
+        self.size = Pixels(if (self.touch_scale - 1.0).abs() < 1e-4 { base } else { base * self.touch_scale });
         self
     }
 
-    /// Sets the inner padding around the text area (default `[6, 9]`).
+    /// Sets the inner padding around the text area (default `[6, 9]`, touch-scaled internally by `kit`).
     pub fn padding(mut self, padding: impl Into<Padding>) -> Self {
-        self.padding = padding.into();
+        let p = padding.into();
+        let s = self.touch_scale;
+        self.padding = if (s - 1.0).abs() < 1e-4 { p } else { Padding { top: (p.top * s).round(), right: (p.right * s).round(), bottom: (p.bottom * s).round(), left: (p.left * s).round() } };
         self
     }
 
@@ -1413,6 +1418,7 @@ impl<'a, Message: Clone + 'a> Widget<Message, iced::Theme, iced::Renderer>
             palette: self.palette,
             security: self.security,
             text_size: self.size,
+            touch_scale: self.touch_scale,
             on_input: self.on_input.as_deref(),
             on_paste: self.on_paste.as_deref(),
             clock: self.clock.as_deref(),

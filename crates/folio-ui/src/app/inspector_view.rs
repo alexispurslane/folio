@@ -9,11 +9,11 @@ use crate::doc_map::{
 use crate::icons;
 use crate::kit::{self, SegmentOption};
 use crate::match_review::{MatchReviewColors, MatchReviewPanelSpec, view_match_review_panel};
-use crate::motion_widgets::{SlidingInkRule, sidebar_ink_tab_style};
+use crate::motion_widgets::SlidingInkRule;
 use folio_cite::{BibliographyPlacement, CitationStyle, LibraryFilter};
 use folio_core::CalloutKind;
 use folio_spell::{DocSpellIssue, ScriptLintKind, SpellIssueKind};
-use iced::widget::{Id, button, column, container, row, space, text};
+use iced::widget::{Id, column, container, row, space, text};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use std::sync::Arc;
 
@@ -40,31 +40,17 @@ fn view_sidebar_tab<'a>(
     spec: SidebarTabSpec<'a>,
     p: crate::theme::ThemePalette,
 ) -> Element<'a, Message> {
-    let (badge_count, badge_col) = spec.badge;
-    let fg = kit::rgba(if spec.active { p.ink } else { p.muted_ink });
-    let icon_fg = kit::rgba(if spec.active { p.accent } else { p.muted_ink });
-    let mut inner = row![
-        icons::icon_svg(spec.icon_bytes, 14.0, icon_fg),
-        text(spec.label)
-            .size(11.5)
-            .wrapping(text::Wrapping::None)
-            .color(fg),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    if badge_count > 0 {
-        inner = inner.push(kit::count_badge(badge_count, badge_col, p, None));
-    }
-    container(
-        button(container(inner).width(Length::Fill).center_x(Length::Fill))
-            .width(Length::Fill)
-            .padding([6, 4])
-            .style(move |_, status| sidebar_ink_tab_style(spec.active, status, p))
-            .on_press(spec.on_press),
+    kit::sidebar_tab_button(
+        kit::SidebarTabButtonSpec {
+            id_str: spec.id_str,
+            icon_bytes: spec.icon_bytes,
+            label: spec.label,
+            active: spec.active,
+            badge: spec.badge,
+            on_press: spec.on_press,
+        },
+        p,
     )
-    .id(Id::new(spec.id_str))
-    .width(Length::Fill)
-    .into()
 }
 
 struct SidebarShellSpec<'a> {
@@ -117,10 +103,17 @@ fn view_overlay_drawer_close_button<'a>(
 ) -> Element<'a, Message> {
     kit::with_id(
         id_str,
-        button(icons::icon_svg(icons::CLOSE_SVG, 15.0, kit::rgba(p.muted_ink)))
-            .padding([8, 8])
-            .style(move |_, status| kit::chrome_toggle_style(false, status, p))
-            .on_press(on_press),
+        kit::chrome_icon_button(
+            kit::ChromeIconButtonSpec {
+                svg_bytes: icons::CLOSE_SVG,
+                size: 15.0,
+                color: kit::rgba(p.muted_ink),
+                active: false,
+                padding: [8, 8],
+                on_press: Some(on_press),
+            },
+            p,
+        ),
     )
 }
 
@@ -239,7 +232,11 @@ impl FolioApp {
                 tabs,
                 body,
                 body_pad: [0, 0],
-                header_height: if is_overlay { 44.0 } else { 40.0 },
+                header_height: if is_overlay {
+                    self.responsive_metrics().titlebar_height()
+                } else {
+                    40.0
+                },
                 width,
                 radius: iced::border::Radius {
                     top_left: inner_r,
@@ -374,7 +371,11 @@ impl FolioApp {
                 tabs,
                 body,
                 body_pad,
-                header_height: if is_overlay { 44.0 } else { 40.0 },
+                header_height: if is_overlay {
+                    self.responsive_metrics().titlebar_height()
+                } else {
+                    40.0
+                },
                 width,
                 radius: iced::border::Radius {
                     top_left: 0.0,

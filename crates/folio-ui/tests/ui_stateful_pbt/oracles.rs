@@ -241,6 +241,7 @@ pub fn assert_app_matches_model(
     assert_platform_ime_and_back_invariants(app, &snap, ctx);
     assert_window_size_invariants(app, ctx);
     assert_safe_insets_invariants(app, ctx);
+    assert_touch_scale_invariants(app, ctx);
 
     if ctx.settled {
         assert_transclusion_oracle_matches(&snap, &expected_transclusions, model, ctx);
@@ -297,6 +298,46 @@ fn assert_safe_insets_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
             ctx.action
         );
     }
+}
+
+/// Independent oracle checking DPI-driven touch chrome scale and scaled titlebar height.
+fn assert_touch_scale_invariants(app: &FolioApp, ctx: &StepCheckCtx<'_, '_>) {
+    let scale = app.display_scale_factor();
+    assert!(
+        scale.is_finite() && (0.5..=4.0).contains(&scale),
+        "step {} ({:?}): display_scale_factor {scale} out of [0.5, 4.0]",
+        ctx.step_idx,
+        ctx.action
+    );
+    let safe = app.safe_insets();
+    let sz = app.window_size();
+    let eff_w = (sz.width - safe.horizontal_total()).max(280.0);
+    let eff_h = (sz.height - safe.vertical_total()).max(220.0);
+    let is_phone = eff_w < 480.0 || eff_h < 520.0;
+    let is_touch_chrome = is_phone || app.is_touch_input_active();
+    let expected_touch_scale = if !is_touch_chrome || scale <= 1.0 {
+        1.0
+    } else {
+        (1.0 + 0.12 * (scale - 1.0)).clamp(1.0, 1.25)
+    };
+    let resp = app.responsive_metrics();
+    assert!(
+        (resp.touch_scale - expected_touch_scale).abs() < 1e-5,
+        "step {} ({:?}): responsive_metrics().touch_scale={} != expected {expected_touch_scale} (eff={eff_w}x{eff_h}, touch={}, scale={scale})",
+        ctx.step_idx,
+        ctx.action,
+        resp.touch_scale,
+        app.is_touch_input_active()
+    );
+    let base_bar_h = if eff_w < 680.0 || is_phone { 44.0 } else { 40.0 };
+    let expected_bar_h = (base_bar_h * expected_touch_scale).round();
+    assert!(
+        (resp.titlebar_height() - expected_bar_h).abs() < 0.01,
+        "step {} ({:?}): titlebar_height()={} != expected {expected_bar_h}",
+        ctx.step_idx,
+        ctx.action,
+        resp.titlebar_height()
+    );
 }
 
 fn assert_platform_ime_and_back_invariants(

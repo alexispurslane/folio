@@ -4,9 +4,9 @@
 use super::editing::{
     ClipboardAction, ClipboardPillLayout, EditOutcome, FieldBuffer, FieldEditability,
     FieldSecurity, PILL_HEIGHT_PX, TEXT_FIELD_HANDLE_END_ID, TEXT_FIELD_HANDLE_START_ID,
-    TEXT_FIELD_PILL_ID, clipboard_pill_actions, compute_clipboard_pill_layout, copy_selection,
-    cut_selection, edge_autoscroll_delta, horizontal_scroll_offset, paste_sanitized,
-    resolve_handle_drag,
+    TEXT_FIELD_PILL_ID, clipboard_pill_actions, compute_clipboard_pill_layout_with_height,
+    copy_selection, cut_selection, edge_autoscroll_delta, horizontal_scroll_offset,
+    paste_sanitized, resolve_handle_drag,
 };
 use super::{FieldParagraph, TextFieldState};
 use crate::doc_widget::{
@@ -98,6 +98,7 @@ pub(super) struct TextFieldOverlay<'a, 'b, Message> {
     pub(super) palette: ThemePalette,
     pub(super) security: FieldSecurity,
     pub(super) text_size: Pixels,
+    pub(super) touch_scale: f32,
     pub(super) on_input: Option<&'b dyn Fn(String) -> Message>,
     pub(super) on_paste: Option<&'b dyn Fn(String) -> Message>,
     pub(super) clock: Option<&'b dyn Fn() -> Instant>,
@@ -164,15 +165,17 @@ impl<Message> TextFieldOverlay<'_, '_, Message> {
             if actions.is_empty() {
                 None
             } else {
-                let seg_widths = measure_pill_segments(&actions);
+                let s = self.touch_scale.clamp(1.0, crate::responsive::MAX_CHROME_TOUCH_SCALE);
+                let pill_h = (PILL_HEIGHT_PX * s).round();
+                let seg_widths = measure_pill_segments(&actions, s);
                 let anchor_x = self.pill_anchor_x(selection);
                 let safe_viewport =
                     crate::platform::current_safe_insets().usable_viewport(window_size);
-                compute_clipboard_pill_layout(
+                compute_clipboard_pill_layout_with_height(
                     anchor_x,
                     self.field_bounds,
                     safe_viewport,
-                    handles.is_some(),
+                    (handles.is_some(), pill_h),
                     &seg_widths,
                 )
             }
@@ -600,16 +603,22 @@ fn hit_test_pill(pill: &Option<ClipboardPillLayout>, pos: Point) -> Option<Clipb
         .map(|seg| seg.action)
 }
 
-fn measure_pill_segments(actions: &[ClipboardAction]) -> Vec<(ClipboardAction, f32)> {
+fn measure_pill_segments(
+    actions: &[ClipboardAction],
+    touch_scale: f32,
+) -> Vec<(ClipboardAction, f32)> {
     type P = <iced::Renderer as adv_text::Renderer>::Paragraph;
     let font = kit::ui_font();
+    let font_px = PILL_FONT_SIZE_PX * touch_scale;
+    let pad_x = PILL_SEGMENT_PAD_X_PX * touch_scale;
+    let min_w = (PILL_SEGMENT_MIN_W_PX * touch_scale).round();
     actions
         .iter()
         .map(|&action| {
             let para = P::with_text(adv_text::Text {
                 content: action.label(),
                 bounds: Size::INFINITE,
-                size: Pixels(PILL_FONT_SIZE_PX),
+                size: Pixels(font_px),
                 line_height: adv_text::LineHeight::default(),
                 font,
                 align_x: adv_text::Alignment::Center,
@@ -617,9 +626,7 @@ fn measure_pill_segments(actions: &[ClipboardAction]) -> Vec<(ClipboardAction, f
                 shaping: adv_text::Shaping::Auto,
                 wrapping: adv_text::Wrapping::None,
             });
-            let width = (para.min_width() + PILL_SEGMENT_PAD_X_PX)
-                .ceil()
-                .max(PILL_SEGMENT_MIN_W_PX);
+            let width = (para.min_width() + pad_x).ceil().max(min_w);
             (action, width)
         })
         .collect()
@@ -685,6 +692,8 @@ fn draw_clipboard_pill(
     active_action: Option<ClipboardAction>,
     viewport: Rectangle,
 ) {
+    let pill_h = pill.bounds.height;
+    let font_px = PILL_FONT_SIZE_PX * (pill_h / PILL_HEIGHT_PX).max(1.0);
     let shadow = kit::elevated_popover_surface(p).shadow;
     renderer.fill_quad(
         renderer::Quad {
@@ -717,7 +726,7 @@ fn draw_clipboard_pill(
             };
             let inset = Rectangle::new(
                 Point::new(seg.rect.x + 1.0, seg.rect.y + 1.0),
-                Size::new((seg.rect.width - 2.0).max(1.0), (PILL_HEIGHT_PX - 2.0).max(1.0)),
+                Size::new((seg.rect.width - 2.0).max(1.0), (pill_h - 2.0).max(1.0)),
             );
             renderer.fill_quad(
                 renderer::Quad {
@@ -744,7 +753,7 @@ fn draw_clipboard_pill(
             adv_text::Text {
                 content: seg.action.label().to_owned(),
                 bounds: Size::new(f32::INFINITY, seg.rect.height),
-                size: Pixels(PILL_FONT_SIZE_PX),
+                size: Pixels(font_px),
                 line_height: adv_text::LineHeight::default(),
                 font,
                 align_x: adv_text::Alignment::Center,
@@ -762,7 +771,7 @@ fn draw_clipboard_pill(
                 renderer::Quad {
                     bounds: Rectangle::new(
                         Point::new(seg.rect.x + seg.rect.width, seg.rect.y + 5.0),
-                        Size::new(1.0, (PILL_HEIGHT_PX - 10.0).max(1.0)),
+                        Size::new(1.0, (pill_h - 10.0).max(1.0)),
                     ),
                     ..renderer::Quad::default()
                 },

@@ -32,17 +32,21 @@ pub use bubbles::{
     BUBBLE_ICON_BTN_W_PX, BUBBLE_ICON_SIZE_PX, BlockActionBubbleSpec, BlockBubbleFootprint,
     BlockBubblePasteAction, BlockBubblePasteFootprint, BlockBubbleSelectionActions,
     BubbleClipboardGroup, BubbleClipboardPaste, FLOATING_BUBBLE_HEIGHT_PX, block_action_bubble,
-    block_action_bubble_size, bubble_divider, bubble_icon_button, bubble_paste_blocks_button,
-    bubble_svg_button, floating_action_bubble, paste_blocks_badge_label,
-    paste_blocks_button_width, push_bubble_clipboard_buttons,
+    block_action_bubble_size, bubble_divider, bubble_icon_btn_h, bubble_icon_btn_w,
+    bubble_icon_button, bubble_icon_size, bubble_paste_blocks_button, bubble_svg_button,
+    floating_action_bubble, floating_bubble_height, floating_bubble_horizontal_chrome,
+    paste_blocks_badge_label, paste_blocks_button_width, push_bubble_clipboard_buttons,
 };
 
 pub use buttons::{
-    ConcentricPillState, ConcentricPillStyleSpec, MenuActionRowSpec, MenuSubmenuRowSpec,
-    accent_chip, chrome_toggle_style, concentric_pill_button_style, danger_primary_button,
-    ghost_button_style, icon_button, icon_label_button, icon_step_button, menu_action_row,
-    menu_row_style, menu_submenu_row, nav_item_style, primary_button, primary_button_style,
-    right_pill_segment_style, secondary_button, secondary_button_style, subtle_button,
+    ChromeIconButtonSpec, ChromeMenuButtonSpec, ChromePrimaryButtonSpec, ConcentricPillState,
+    ConcentricPillStyleSpec, MenuActionRowSpec, MenuSubmenuRowSpec, SidebarTabButtonSpec,
+    accent_chip, back_nav_button, chrome_icon_button, chrome_icon_footprint_w, chrome_menu_button,
+    chrome_primary_button, chrome_toggle_style, concentric_pill_button_style,
+    danger_primary_button, ghost_button_style, icon_button, icon_label_button, icon_step_button,
+    menu_action_row, menu_icon_action_row, menu_row_style, menu_submenu_row, nav_item_style,
+    picker_tile_button, primary_button, primary_button_style, right_pill_segment_style,
+    secondary_button, secondary_button_style, sidebar_tab_button, subtle_button,
     subtle_button_focused, tab_toggle_style,
 };
 pub use forms::{
@@ -61,6 +65,7 @@ pub use surfaces::{
 use crate::theme::ThemePalette;
 use iced::widget::{Id, container};
 use iced::{Color, Element, Font};
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 /// Shared logical width (px) for the Settings Font Preview specimen viewport.
@@ -71,6 +76,85 @@ pub const FONT_PREVIEW_HEIGHT_PX: u32 = 136;
 pub const POPOVER_MARGIN_PX: f32 = 8.0;
 /// Shared maximum logical width (px) for the Insert Block / Turn Into picker card.
 pub const BLOCK_PICKER_MAX_WIDTH_PX: f32 = 316.0;
+
+thread_local! {
+    static ACTIVE_TOUCH_SCALE: Cell<f32> = const { Cell::new(1.0) };
+}
+
+struct TouchScaleGuard {
+    prev: f32,
+}
+
+impl Drop for TouchScaleGuard {
+    fn drop(&mut self) {
+        ACTIVE_TOUCH_SCALE.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Evaluates `build` with `scale` installed as the thread-local UI-kit touch scaling factor,
+/// restoring the previous scale automatically on return or panic unwind.
+///
+/// Called once at the root of `FolioApp::view` so `kit` components scale interactive touch
+/// targets internally without requiring usage code to pass a scaling factor.
+pub fn with_touch_scale<R>(scale: f32, build: impl FnOnce() -> R) -> R {
+    let clamped = if scale.is_finite() {
+        scale.clamp(1.0, crate::responsive::MAX_CHROME_TOUCH_SCALE)
+    } else {
+        1.0
+    };
+    let prev = ACTIVE_TOUCH_SCALE.with(|cell| cell.replace(clamped));
+    let _guard = TouchScaleGuard { prev };
+    build()
+}
+
+/// Returns the active thread-local UI-kit touch scale factor (`1.0` outside [`with_touch_scale`]).
+#[must_use]
+pub fn active_touch_scale() -> f32 {
+    ACTIVE_TOUCH_SCALE.with(Cell::get)
+}
+
+#[must_use]
+pub(crate) fn scale_px(base: f32) -> f32 {
+    let s = active_touch_scale();
+    if (s - 1.0).abs() < 1e-4 {
+        base
+    } else {
+        base * s
+    }
+}
+
+#[must_use]
+pub(crate) fn scale_px_round(base: f32) -> f32 {
+    let s = active_touch_scale();
+    if (s - 1.0).abs() < 1e-4 {
+        base
+    } else {
+        (base * s).round()
+    }
+}
+
+#[must_use]
+pub(crate) fn scale_pad(base: [u16; 2]) -> [u16; 2] {
+    let s = active_touch_scale();
+    if (s - 1.0).abs() < 1e-4 {
+        base
+    } else {
+        [
+            (f32::from(base[0]) * s).round() as u16,
+            (f32::from(base[1]) * s).round() as u16,
+        ]
+    }
+}
+
+#[must_use]
+pub(crate) fn scale_u32(base: u32) -> u32 {
+    let s = active_touch_scale();
+    if (s - 1.0).abs() < 1e-4 {
+        base
+    } else {
+        (base as f32 * s).round() as u32
+    }
+}
 
 static UI_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
 static CODE_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
@@ -256,7 +340,7 @@ pub fn inline_format_icon<'a, Message: 'a>(
     kind: folio_core::InlineFormatKind,
     color: [f32; 4],
 ) -> Element<'a, Message> {
-    inline_format_icon_sized(kind, color, 12.5)
+    inline_format_icon_sized(kind, color, scale_px(12.5))
 }
 
 /// Crisp typographic icon for Bold, Italic, Underline, and Strikethrough scaled proportionally

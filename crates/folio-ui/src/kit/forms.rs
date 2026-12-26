@@ -2,7 +2,7 @@
 
 use super::{
     control_button_bg, control_button_border, icon_step_button, on_accent_color, rgba, rgba_alpha,
-    secondary_button_style, with_id,
+    scale_pad, scale_px, scale_px_round, scale_u32, secondary_button_style, with_id,
 };
 use crate::icons;
 use crate::popover_dropdown::{PopoverDropdown, PopoverOption, PopoverTriggerConfig};
@@ -68,7 +68,7 @@ fn build_track_segments<'a, Message: Clone + 'a>(
             p.muted_ink
         };
         let label = text(opt.label)
-            .size(if accent_active { 11.0 } else { 11.5 })
+            .size(scale_px(if accent_active { 11.0 } else { 11.5 }))
             .wrapping(text::Wrapping::None)
             .color(rgba(fg));
         let inner: Element<'a, Message> = if fill_width {
@@ -79,7 +79,7 @@ fn build_track_segments<'a, Message: Clone + 'a>(
         } else {
             label.into()
         };
-        let pad: [u16; 2] = if accent_active { [4, 7] } else { [4, 10] };
+        let pad: [u16; 2] = scale_pad(if accent_active { [4, 7] } else { [4, 10] });
         let mut btn = button(inner)
             .padding(pad)
             .style(move |_, status| {
@@ -153,13 +153,13 @@ pub fn value_stepper<'a, Message: Clone + 'a>(
     row![
         icon_step_button(icons::MINUS_SVG, on_dec, p),
         text(value.into())
-            .size(12.0)
+            .size(scale_px(12.0))
             .color(rgba(p.ink))
             .width(Length::Fill)
             .align_x(Alignment::Center),
         icon_step_button(icons::PLUS_SVG, on_inc, p),
     ]
-    .spacing(4)
+    .spacing(scale_u32(4))
     .align_y(Alignment::Center)
     .into()
 }
@@ -195,11 +195,11 @@ pub fn match_stepper_with_ids<'a, Message: Clone + 'a>(
         with_id(prev_id, icon_step_button(icons::CHEVRON_UP_SVG, on_prev, p)),
         container(
             text(format!("{current_1based} / {total}"))
-                .size(12.0)
+                .size(scale_px(12.0))
                 .wrapping(text::Wrapping::None)
                 .color(rgba(p.ink)),
         )
-        .padding([0, 6]),
+        .padding(scale_pad([0, 6])),
         with_id(
             next_id,
             icon_step_button(icons::CHEVRON_DOWN_SVG, on_next, p)
@@ -316,7 +316,7 @@ pub fn dropdown_trigger_style(status: button::Status, p: ThemePalette) -> button
     }
 }
 
-/// Pre-styled Folio checkbox with consistent 15 px indicator and 12 px label.
+/// Pre-styled Folio checkbox with consistent 15 px (touch-scaled) indicator and 12 px label.
 pub fn checkbox_option<'a, Message: 'a>(
     checked: bool,
     label: impl Into<String>,
@@ -326,9 +326,9 @@ pub fn checkbox_option<'a, Message: 'a>(
     checkbox(checked)
         .label(label.into())
         .on_toggle(on_toggle)
-        .size(15.0)
-        .spacing(7)
-        .text_size(12.0)
+        .size(scale_px_round(15.0))
+        .spacing(scale_u32(7))
+        .text_size(scale_px(12.0))
         .style(move |_, status| checkbox_style(status, p))
 }
 

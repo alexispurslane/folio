@@ -1,6 +1,9 @@
 //! Surface styles, hairline dividers, semantic badges, and multi-topic form sections.
 
-use super::{is_dark_palette, rgba, rgba_alpha, ui_font_mono_bold, ui_font_semibold};
+use super::{
+    is_dark_palette, rgba, rgba_alpha, scale_pad, scale_px, scale_px_round, ui_font_mono_bold,
+    ui_font_semibold,
+};
 use crate::theme::ThemePalette;
 use iced::widget::{column, container, row, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Length, Shadow, Vector};
@@ -232,7 +235,7 @@ pub fn keycap_badge<'a, Message: 'a>(
 // Semantic badges & status indicators
 // =========================================================================
 
-/// Fixed 36 px rounded leading badge box shared by block pickers and `PopoverDropdown` rows.
+/// Fixed 36 px (scaled) rounded leading badge box shared by block pickers and `PopoverDropdown` rows.
 pub fn picker_badge_box<'a, Message: 'a>(
     badge: &str,
     highlighted: bool,
@@ -241,15 +244,16 @@ pub fn picker_badge_box<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     let badge_bg = if highlighted { p.selection } else { p.chrome_bg };
     let fg = badge_color.unwrap_or(if highlighted { p.accent } else { p.muted_ink });
+    let w = scale_px_round(36.0);
     container(
         text(badge.to_owned())
-            .size(10.0)
+            .size(scale_px(10.0))
             .wrapping(text::Wrapping::None)
             .color(rgba(fg)),
     )
-    .width(Length::Fixed(36.0))
-    .center_x(Length::Fixed(36.0))
-    .padding([2, 3])
+    .width(Length::Fixed(w))
+    .center_x(Length::Fixed(w))
+    .padding(scale_pad([2, 3]))
     .style(move |_| rounded_surface(badge_bg, 4.0.into()))
     .into()
 }
@@ -302,11 +306,11 @@ pub fn count_badge<'a, Message: 'a>(
     let fg = rgba(p.contrasting_ink(bg));
     container(
         text(format_compact_badge_count(count))
-            .size(9.5)
+            .size(scale_px(9.5))
             .wrapping(text::Wrapping::None)
             .color(fg),
     )
-    .padding([1, 5])
+    .padding(scale_pad([1, 5]))
     .style(move |_| container::Style {
         background: Some(Background::Color(rgba(bg))),
         border: Border {

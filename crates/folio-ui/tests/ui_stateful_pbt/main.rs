@@ -61,6 +61,7 @@ fn should_verify_render_cache(action: &UiAction, step_idx: usize, is_large_doc: 
                 | UiAction::TogglePageBreaks
                 | UiAction::ResizeWindow { .. }
                 | UiAction::SetSafeInsets(_)
+                | UiAction::SetDisplayScale(_)
                 | UiAction::SetSystemAppearance { .. }
         )
 }

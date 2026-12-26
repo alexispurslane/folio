@@ -21,6 +21,31 @@ pub const DOCKED_LEFT_SIDEBAR_WIDTH_PX: f32 = 324.0;
 /// Fixed logical width (px) of the docked right Sources sidebar (`Citations`, `Library`, `Entities`).
 pub const DOCKED_RIGHT_SIDEBAR_WIDTH_PX: f32 = 340.0;
 
+/// Maximum chrome touch-target scale multiplier on ultra-high-DPI touch displays.
+pub const MAX_CHROME_TOUCH_SCALE: f32 = 1.25;
+
+/// Whether the active session uses pointer-first desktop input or touch-capable chrome input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromeInputMode {
+    #[default]
+    Pointer,
+    Touch,
+}
+
+/// Computes the chrome touch-target scale multiplier from touch capability and display DPI scale.
+///
+/// Desktop pointer sessions (`!is_touch_chrome`) and standard `1.0x` density screens always stay
+/// at `1.0`. On high-DPI phones and touch screens, interactive chrome scales continuously with
+/// `display_scale_factor` up to [`MAX_CHROME_TOUCH_SCALE`] (`1.25x`), reaching ~`1.20x` (~20%
+/// larger buttons and touch targets) on `420 dpi` (`2.625x`) phones.
+#[must_use]
+pub fn compute_chrome_touch_scale(is_touch_chrome: bool, display_scale_factor: f32) -> f32 {
+    if !is_touch_chrome || !display_scale_factor.is_finite() || display_scale_factor <= 1.0 {
+        return 1.0;
+    }
+    (1.0 + 0.12 * (display_scale_factor - 1.0)).clamp(1.0, MAX_CHROME_TOUCH_SCALE)
+}
+
 /// Placement mode of a left or right sidebar panel for the current viewport size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarPlacement {
@@ -75,15 +100,37 @@ pub struct ResponsiveMetrics {
     pub right_sidebar_placement: SidebarPlacement,
     pub overlay_sidebar_width: f32,
     pub center_editor_width: f32,
+    pub touch_scale: f32,
 }
 
 impl ResponsiveMetrics {
-    /// Computes responsive layout metrics from `(window_size, left_open, right_open)`.
+    /// Computes responsive layout metrics from `(window_size, left_open, right_open)` at `1.0x`
+    /// display scale with pointer input.
     #[must_use]
     pub fn from_window(window_size: Size, left_open: bool, right_open: bool) -> Self {
+        Self::from_window_with_scale(
+            window_size,
+            left_open,
+            right_open,
+            ChromeInputMode::Pointer,
+            1.0,
+        )
+    }
+
+    /// Computes responsive layout metrics including DPI-aware touch chrome scaling.
+    #[must_use]
+    pub fn from_window_with_scale(
+        window_size: Size,
+        left_open: bool,
+        right_open: bool,
+        input_mode: ChromeInputMode,
+        display_scale_factor: f32,
+    ) -> Self {
         let clamped = clamp_window_size(window_size);
         let width = clamped.width;
         let is_phone = width < 480.0 || clamped.height < 520.0;
+        let is_touch_chrome = is_phone || matches!(input_mode, ChromeInputMode::Touch);
+        let touch_scale = compute_chrome_touch_scale(is_touch_chrome, display_scale_factor);
 
         let chrome_tier = if is_phone || width < 560.0 {
             ChromeTier::Compact
@@ -126,6 +173,7 @@ impl ResponsiveMetrics {
             right_sidebar_placement,
             overlay_sidebar_width,
             center_editor_width,
+            touch_scale,
         }
     }
 
@@ -204,14 +252,16 @@ impl ResponsiveMetrics {
         !self.is_compact_width()
     }
 
-    /// Returns the logical titlebar height (`44 px` touch-friendly on compact, `40 px` on desktop).
+    /// Returns the logical titlebar height (`44 px` base on compact/phone, `40 px` on desktop),
+    /// scaled by `touch_scale` on high-DPI touch displays.
     #[must_use]
-    pub const fn titlebar_height(&self) -> f32 {
-        if self.is_compact_width() {
+    pub fn titlebar_height(&self) -> f32 {
+        let base = if self.is_compact_width() || self.is_phone_layout() {
             44.0
         } else {
             40.0
-        }
+        };
+        (base * self.touch_scale).round()
     }
 
     /// Clamps a modal dialog's `(ideal_w, ideal_h)` to fit cleanly inside the live window bounds.

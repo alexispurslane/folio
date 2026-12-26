@@ -755,6 +755,7 @@ pub enum UiAction {
         height: u16,
     },
     SetSafeInsets(folio_ui::SafeInsets),
+    SetDisplayScale(f32),
     SetSystemAppearance {
         appearance: SystemAppearance,
         via_worker_event: bool,
@@ -1513,6 +1514,19 @@ fn arb_chrome_action() -> impl Strategy<Value = UiAction> {
                 ime_bottom,
             })
         }),
+        2 => prop_oneof![
+            Just(1.0_f32),
+            Just(1.5_f32),
+            Just(2.0_f32),
+            Just(2.625_f32),
+            Just(3.0_f32),
+            Just(3.5_f32),
+            Just(0.0_f32),
+            Just(-2.0_f32),
+            Just(f32::NAN),
+            Just(f32::INFINITY),
+        ]
+        .prop_map(UiAction::SetDisplayScale),
         2 => (
             prop_oneof![Just(SystemAppearance::Light), Just(SystemAppearance::Dark)],
             any::<bool>(),
